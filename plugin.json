@@ -1,0 +1,15 @@
+{
+  "id": "quotaMonitor",
+  "name": "Quota Monitor",
+  "description": "Display remaining subscription quota for Codex, Claude, and Antigravity in the status bar with customizable window selection, compact layout, and a detailed popout",
+  "version": "1.1.0",
+  "author": "modolet",
+  "type": "widget",
+  "capabilities": ["dankbar-widget"],
+  "component": "./QuotaMonitorWidget.qml",
+  "settings": "./QuotaMonitorSettings.qml",
+  "icon": "data_usage",
+  "requires_dms": ">=1.7.0",
+  "dependencies": ["python3"],
+  "permissions": ["settings_read", "settings_write", "process"]
+}

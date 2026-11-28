@@ -1,0 +1,1167 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Common
+import qs.DCommon.Widgets
+import qs.Modules.Plugins
+
+PluginComponent {
+    id: root
+
+    QuotaLogic {
+        id: logic
+    }
+
+    QuotaI18n {
+        id: i18n
+        pluginId: root.pluginId || "quotaMonitor"
+        languageMode: root.languageMode
+    }
+
+    layerNamespacePlugin: "quota-monitor"
+    popoutWidth: 396
+
+    // Settings backed by PluginSettings / pluginData
+    readonly property string languageMode: {
+        const lang = pluginData?.languageMode;
+        return (lang === "auto" || lang === "zh_CN" || lang === "en") ? lang : "auto";
+    }
+    readonly property string serviceMode: {
+        const mode = pluginData?.serviceMode;
+        return (mode === "auto" || mode === "custom" || mode === "all" || mode === "codex" || mode === "claude" || mode === "antigravity")
+            ? mode
+            : "auto";
+    }
+    readonly property var selectedWindows: logic.normalizeSelectedWindowIds(pluginData?.selectedWindows)
+    readonly property string barSortMode: {
+        const sort = pluginData?.barSortMode;
+        return (sort === "selection" || sort === "lowest" || sort === "duration") ? sort : "selection";
+    }
+    readonly property string indicatorStyle: pluginData?.indicatorStyle === "ring" ? "ring" : "bar"
+    readonly property bool compactLayout: pluginData?.compactLayout !== undefined ? Boolean(pluginData.compactLayout) : false
+    readonly property bool showText: pluginData?.showText !== undefined ? Boolean(pluginData.showText) : true
+    readonly property bool showWindowLabel: pluginData?.showWindowLabel !== undefined ? Boolean(pluginData.showWindowLabel) : true
+    readonly property int refreshIntervalSec: {
+        const n = Number(pluginData?.refreshInterval);
+        return (Number.isFinite(n) && n >= 15 && n <= 3600) ? Math.round(n) : 60;
+    }
+
+    // Data & runtime state
+    property var services: []
+    property bool hasLoaded: false
+    property bool isRefreshing: false
+    property string loadError: ""
+    property double lastCheckedAt: 0
+    property double nowSec: Math.floor(Date.now() / 1000)
+
+    property var _activeProcess: null
+    property bool _transientRetryScheduled: false
+
+    // Unified bar groups:
+    // - Custom mode: ALL checked windows in exact order (no truncation, no silent fallback when empty/missing)
+    // - Legacy modes: auto / all / codex / claude / antigravity
+    readonly property var barModel: logic.selectBarGroups(
+        root.services,
+        root.serviceMode,
+        root.selectedWindows,
+        root.barSortMode
+    )
+    readonly property var barGroups: barModel.groups
+    readonly property bool isCustomEmptySelection: barModel.mode === "custom" && barModel.emptySelection
+    readonly property bool isMultiBarGroup: root.barGroups.length > 1
+    readonly property real horizontalLabelMaxWidth: {
+        if (root.compactLayout)
+            return 28;
+        return root.isMultiBarGroup ? 48 : 64;
+    }
+    readonly property real barLogoSize: {
+        if (root.compactLayout)
+            return Math.max(12, Math.min(14, root.iconSize - 2));
+        return Math.max(14, Math.min(18, root.iconSize));
+    }
+    readonly property real verticalLogoSize: {
+        if (root.compactLayout)
+            return Math.max(11, Math.min(13, root.iconSize - 2));
+        return Math.max(13, Math.min(16, root.iconSize));
+    }
+    readonly property real verticalContentWidth: Math.max(18, Math.round(root.widgetThickness - 4))
+    readonly property string localizedLoadError: root.loadError ? i18n.tMessage(root.loadError) : ""
+
+    readonly property string scriptPath: {
+        const rawUrl = Qt.resolvedUrl("quota.py").toString();
+        let path = rawUrl;
+        try {
+            path = decodeURIComponent(rawUrl);
+        } catch (_) {}
+        if (path.startsWith("file://"))
+            path = path.slice(7);
+        if (path && path !== "quota.py")
+            return path;
+        const dir = pluginService?.availablePlugins?.[pluginId]?.pluginDirectory ?? "";
+        return dir ? (dir + "/quota.py") : "quota.py";
+    }
+
+    function serviceAccentColor(serviceId) {
+        if (serviceId === "codex")
+            return Theme.primary;
+        if (serviceId === "claude")
+            return Theme.secondary;
+        if (serviceId === "antigravity")
+            return Theme.info;
+        return Theme.info;
+    }
+
+    function remainingColor(serviceStatus, remainingPercent, serviceId) {
+        if (serviceStatus === "unavailable")
+            return Theme.onSurface_38;
+        if (remainingPercent <= 10)
+            return Theme.error;
+        if (remainingPercent <= 20 || serviceStatus === "stale")
+            return Theme.warning;
+        return serviceAccentColor(serviceId);
+    }
+
+    function statusChipBg(status) {
+        if (status === "ok")
+            return Theme.withAlpha(Theme.success, 0.16);
+        if (status === "stale")
+            return Theme.withAlpha(Theme.warning, 0.18);
+        return Theme.withAlpha(Theme.error, 0.16);
+    }
+
+    function statusChipFg(status) {
+        if (status === "ok")
+            return Theme.success;
+        if (status === "stale")
+            return Theme.warning;
+        return Theme.error;
+    }
+
+    function isWindowPinnedInBar(windowId) {
+        const ids = barModel.selectedWindowIds || [];
+        return ids.indexOf(windowId) !== -1;
+    }
+
+    function isServiceFocusedInBar(serviceId) {
+        const ids = barModel.selectedServiceIds || [];
+        return ids.indexOf(serviceId) !== -1;
+    }
+
+    function _persistDiscoveredWindows(serviceList) {
+        if (!pluginService || !pluginId || typeof pluginService.savePluginState !== "function")
+            return;
+        const existing = typeof pluginService.loadPluginState === "function"
+            ? pluginService.loadPluginState(pluginId, "discoveredWindows", [])
+            : [];
+        const merged = logic.extractDiscoveredWindows(serviceList, existing);
+        if (JSON.stringify(merged) !== JSON.stringify(existing || []))
+            pluginService.savePluginState(pluginId, "discoveredWindows", merged);
+    }
+
+    function refresh() {
+        if (root.isRefreshing || root._activeProcess !== null)
+            return;
+
+        root.isRefreshing = true;
+        root.nowSec = Math.floor(Date.now() / 1000);
+        transientRetryTimer.stop();
+
+        const proc = fetchProcessComponent.createObject(root, {
+            command: ["python3", root.scriptPath]
+        });
+        if (!proc) {
+            root.isRefreshing = false;
+            root.hasLoaded = true;
+            root.loadError = "Failed to initialize quota fetch process.";
+            return;
+        }
+
+        root._activeProcess = proc;
+        fetchTimeoutTimer.restart();
+        proc.running = true;
+    }
+
+    function _finishProcess(proc, exitCode, stdoutText, stderrText, timedOut) {
+        if (proc._settled)
+            return;
+        proc._settled = true;
+
+        fetchTimeoutTimer.stop();
+        if (root._activeProcess === proc)
+            root._activeProcess = null;
+
+        root.isRefreshing = false;
+        root.hasLoaded = true;
+        root.nowSec = Math.floor(Date.now() / 1000);
+
+        if (timedOut) {
+            root.loadError = "Quota script timed out after 15s.";
+        } else if (exitCode !== 0) {
+            const errMsg = (stderrText || "").trim();
+            root.loadError = errMsg
+                ? ("quota.py failed (exit " + exitCode + "): " + errMsg.split(/\r?\n/)[0])
+                : ("quota.py exited with code " + exitCode + ".");
+        } else {
+            const result = logic.parsePayload(stdoutText);
+            if (!result.ok) {
+                root.loadError = result.error;
+            } else {
+                const merged = logic.mergeTransientUpdating(root.services, result.services);
+                root.services = merged.services;
+                root.loadError = "";
+                root.lastCheckedAt = root.nowSec;
+                root._persistDiscoveredWindows(merged.services);
+                if (merged.needsRetry && !root._transientRetryScheduled) {
+                    root._transientRetryScheduled = true;
+                    transientRetryTimer.restart();
+                } else if (!merged.needsRetry) {
+                    root._transientRetryScheduled = false;
+                }
+            }
+        }
+
+        try {
+            proc.destroy();
+        } catch (_) {}
+    }
+
+    pillRightClickAction: () => root.refresh()
+
+    Component.onCompleted: {
+        Qt.callLater(root.refresh);
+    }
+
+    Component.onDestruction: {
+        refreshTimer.stop();
+        fetchTimeoutTimer.stop();
+        transientRetryTimer.stop();
+        clockTimer.stop();
+        if (root._activeProcess) {
+            const proc = root._activeProcess;
+            root._activeProcess = null;
+            proc._settled = true;
+            try {
+                proc.running = false;
+                proc.destroy();
+            } catch (_) {}
+        }
+    }
+
+    onSurfaceLiveChanged: {
+        if (root.surfaceLive) {
+            const age = Math.floor(Date.now() / 1000) - root.lastCheckedAt;
+            if (!root.hasLoaded || age >= root.refreshIntervalSec)
+                root.refresh();
+        }
+    }
+
+    onInteractionActiveChanged: {
+        if (root.interactionActive) {
+            root.nowSec = Math.floor(Date.now() / 1000);
+            const age = root.nowSec - root.lastCheckedAt;
+            if (!root.hasLoaded || age >= Math.min(30, root.refreshIntervalSec))
+                root.refresh();
+        }
+    }
+
+    Timer {
+        id: refreshTimer
+        interval: root.refreshIntervalSec * 1000
+        repeat: true
+        running: root.surfaceLive
+        onTriggered: root.refresh()
+    }
+
+    Timer {
+        id: fetchTimeoutTimer
+        interval: 15000
+        repeat: false
+        onTriggered: {
+            if (root._activeProcess) {
+                const proc = root._activeProcess;
+                try {
+                    proc.running = false;
+                } catch (_) {}
+                root._finishProcess(proc, 124, "", "", true);
+            }
+        }
+    }
+
+    Timer {
+        id: transientRetryTimer
+        interval: 2000
+        repeat: false
+        onTriggered: {
+            root._transientRetryScheduled = false;
+            root.refresh();
+        }
+    }
+
+    Timer {
+        id: clockTimer
+        interval: 15000
+        repeat: true
+        running: root.interactionActive
+        onTriggered: root.nowSec = Math.floor(Date.now() / 1000)
+    }
+
+    Component {
+        id: fetchProcessComponent
+
+        Process {
+            id: proc
+            running: false
+
+            property bool _settled: false
+            property bool _exitSeen: false
+            property bool _outSeen: false
+            property bool _errSeen: false
+            property int _exitCode: -1
+            property string _outText: ""
+            property string _errText: ""
+
+            function _maybeFinish() {
+                if (_settled || !_exitSeen || !_outSeen || !_errSeen)
+                    return;
+                root._finishProcess(proc, _exitCode, _outText, _errText, false);
+            }
+
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    proc._outText = text || "";
+                    proc._outSeen = true;
+                    proc._maybeFinish();
+                }
+            }
+
+            stderr: StdioCollector {
+                onStreamFinished: {
+                    proc._errText = text || "";
+                    proc._errSeen = true;
+                    proc._maybeFinish();
+                }
+            }
+
+            onExited: exitCode => {
+                proc._exitCode = exitCode;
+                proc._exitSeen = true;
+                proc._maybeFinish();
+            }
+        }
+    }
+
+    horizontalBarPill: Component {
+        Row {
+            id: hPillRow
+            spacing: root.compactLayout ? 4 : Theme.spacingS
+
+            // Loading / Empty / Error / Custom-empty fallback when no bar groups are shown
+            Row {
+                visible: root.barGroups.length === 0
+                spacing: root.compactLayout ? 3 : Theme.spacingXS
+                anchors.verticalCenter: parent.verticalCenter
+
+                DIcon {
+                    name: root.loadError
+                        ? "error_outline"
+                        : (root.isCustomEmptySelection ? "tune" : "data_usage")
+                    size: root.barLogoSize
+                    color: root.loadError ? Theme.error : Theme.surfaceVariantText
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                StyledText {
+                    visible: root.showText
+                    text: {
+                        if (root.isCustomEmptySelection)
+                            return i18n.t("None");
+                        if (!root.hasLoaded)
+                            return "...";
+                        if (root.loadError)
+                            return i18n.t("Err");
+                        return "--";
+                    }
+                    font.pixelSize: root.compactLayout ? Math.max(9, Math.round(root.textSize * 0.82)) : root.textSize
+                    font.family: Theme.monoFontFamily
+                    font.weight: Theme.fontWeightMedium
+                    color: root.loadError ? Theme.error : Theme.surfaceVariantText
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+
+            Repeater {
+                model: root.barGroups
+
+                Row {
+                    id: hGroupRow
+                    required property var modelData
+                    required property int index
+
+                    readonly property var groupEntries: logic.toArray(hGroupRow.modelData ? hGroupRow.modelData.entries : [])
+                    readonly property bool useStackedMicroBars: hGroupRow.groupEntries.length > 0
+                        && root.indicatorStyle === "bar"
+                        && !root.showText
+                        && hGroupRow.groupEntries.length <= 3
+
+                    spacing: root.compactLayout ? 3 : Theme.spacingXS
+                    anchors.verticalCenter: parent.verticalCenter
+
+                    // Divider between multiple service runs
+                    Rectangle {
+                        visible: hGroupRow.index > 0
+                        width: 1
+                        height: Math.max(10, Math.round(root.widgetThickness * (root.compactLayout ? 0.42 : 0.5)))
+                        color: Theme.outlineVariant
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    // Real SVG service logo (never CX/AG/CL short code)
+                    QuotaServiceLogo {
+                        serviceId: hGroupRow.modelData.serviceId
+                        size: root.barLogoSize
+                        serviceStatus: hGroupRow.modelData.status
+                        fallbackColor: root.serviceAccentColor(hGroupRow.modelData.serviceId)
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    // Stacked micro-bars when bar style + text hidden (up to 3 entries per service run)
+                    Column {
+                        visible: hGroupRow.useStackedMicroBars
+                        spacing: root.compactLayout
+                            ? (hGroupRow.groupEntries.length > 2 ? 1 : 2)
+                            : (hGroupRow.groupEntries.length > 2 ? 2 : 3)
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        Repeater {
+                            model: hGroupRow.useStackedMicroBars ? hGroupRow.groupEntries : []
+
+                            QuotaIndicator {
+                                required property var modelData
+                                windowData: modelData.windowData
+                                serviceStatus: modelData.serviceStatus
+                                indicatorStyle: "bar"
+                                showText: false
+                                showWindowLabel: root.showWindowLabel
+                                compactLayout: root.compactLayout
+                                isVertical: false
+                                widgetThickness: root.widgetThickness
+                                textSize: root.textSize
+                                healthyColor: root.serviceAccentColor(hGroupRow.modelData.serviceId)
+                                maxLabelWidth: root.horizontalLabelMaxWidth
+                                compactStack: hGroupRow.groupEntries.length > 2
+                            }
+                        }
+                    }
+
+                    // Inline window indicators (bar with text, ring, or >3 micro-bars so nothing clips vertically)
+                    Row {
+                        visible: hGroupRow.groupEntries.length > 0 && !hGroupRow.useStackedMicroBars
+                        spacing: root.compactLayout ? 3 : (Theme.spacingXS + 2)
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        Repeater {
+                            model: (hGroupRow.groupEntries.length > 0 && !hGroupRow.useStackedMicroBars) ? hGroupRow.groupEntries : []
+
+                            QuotaIndicator {
+                                required property var modelData
+                                windowData: modelData.windowData
+                                serviceStatus: modelData.serviceStatus
+                                indicatorStyle: root.indicatorStyle
+                                showText: root.showText
+                                showWindowLabel: root.showWindowLabel
+                                compactLayout: root.compactLayout
+                                isVertical: false
+                                widgetThickness: root.widgetThickness
+                                textSize: root.textSize
+                                healthyColor: root.serviceAccentColor(hGroupRow.modelData.serviceId)
+                                maxLabelWidth: root.horizontalLabelMaxWidth
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+                    }
+
+                    // Unavailable / no-windows fallback for legacy service group with 0 windows
+                    QuotaIndicator {
+                        visible: hGroupRow.groupEntries.length === 0
+                        windowData: null
+                        serviceStatus: "unavailable"
+                        indicatorStyle: root.indicatorStyle
+                        showText: root.showText
+                        showWindowLabel: root.showWindowLabel
+                        compactLayout: root.compactLayout
+                        isVertical: false
+                        widgetThickness: root.widgetThickness
+                        textSize: root.textSize
+                        healthyColor: root.serviceAccentColor(hGroupRow.modelData.serviceId)
+                        maxLabelWidth: root.horizontalLabelMaxWidth
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+            }
+        }
+    }
+
+    verticalBarPill: Component {
+        Column {
+            id: vPillCol
+            spacing: root.compactLayout ? 2 : Theme.spacingXS
+
+            // Loading / Empty / Error / Custom-empty fallback
+            Column {
+                visible: root.barGroups.length === 0
+                spacing: 2
+                anchors.horizontalCenter: parent.horizontalCenter
+
+                DIcon {
+                    name: root.loadError
+                        ? "error_outline"
+                        : (root.isCustomEmptySelection ? "tune" : "data_usage")
+                    size: root.verticalLogoSize
+                    color: root.loadError ? Theme.error : Theme.surfaceVariantText
+                    anchors.horizontalCenter: parent.horizontalCenter
+                }
+
+                StyledText {
+                    visible: root.showText
+                    text: {
+                        if (root.isCustomEmptySelection)
+                            return i18n.t("None");
+                        if (!root.hasLoaded)
+                            return "...";
+                        if (root.loadError)
+                            return i18n.t("Err");
+                        return "--";
+                    }
+                    font.pixelSize: Math.max(8, Math.round(root.textSize * 0.76))
+                    font.family: Theme.monoFontFamily
+                    color: root.loadError ? Theme.error : Theme.surfaceVariantText
+                    anchors.horizontalCenter: parent.horizontalCenter
+                }
+            }
+
+            Repeater {
+                model: root.barGroups
+
+                Column {
+                    id: vGroupCol
+                    required property var modelData
+                    required property int index
+
+                    readonly property var groupEntries: logic.toArray(vGroupCol.modelData ? vGroupCol.modelData.entries : [])
+
+                    width: root.verticalContentWidth
+                    spacing: root.compactLayout ? 2 : 3
+                    anchors.horizontalCenter: parent.horizontalCenter
+
+                    Rectangle {
+                        visible: vGroupCol.index > 0
+                        width: Math.max(12, Math.min(22, Math.round(root.widgetThickness * 0.55)))
+                        height: 1
+                        color: Theme.outlineVariant
+                        anchors.horizontalCenter: parent.horizontalCenter
+                    }
+
+                    // Real SVG service logo (never CX/AG/CL short code)
+                    QuotaServiceLogo {
+                        serviceId: vGroupCol.modelData.serviceId
+                        size: root.verticalLogoSize
+                        serviceStatus: vGroupCol.modelData.status
+                        fallbackColor: root.serviceAccentColor(vGroupCol.modelData.serviceId)
+                        anchors.horizontalCenter: parent.horizontalCenter
+                    }
+
+                    Repeater {
+                        model: vGroupCol.groupEntries
+
+                        QuotaIndicator {
+                            required property var modelData
+                            windowData: modelData.windowData
+                            serviceStatus: modelData.serviceStatus
+                            indicatorStyle: root.indicatorStyle
+                            showText: root.showText
+                            showWindowLabel: root.showWindowLabel
+                            compactLayout: root.compactLayout
+                            isVertical: true
+                            widgetThickness: root.widgetThickness
+                            textSize: root.textSize
+                            healthyColor: root.serviceAccentColor(vGroupCol.modelData.serviceId)
+                            anchors.horizontalCenter: parent.horizontalCenter
+                        }
+                    }
+
+                    QuotaIndicator {
+                        visible: vGroupCol.groupEntries.length === 0
+                        windowData: null
+                        serviceStatus: "unavailable"
+                        indicatorStyle: root.indicatorStyle
+                        showText: root.showText
+                        showWindowLabel: root.showWindowLabel
+                        compactLayout: root.compactLayout
+                        isVertical: true
+                        widgetThickness: root.widgetThickness
+                        textSize: root.textSize
+                        healthyColor: root.serviceAccentColor(vGroupCol.modelData.serviceId)
+                        anchors.horizontalCenter: parent.horizontalCenter
+                    }
+                }
+            }
+        }
+    }
+
+    popoutContent: Component {
+        PopoutComponent {
+            id: popout
+
+            headerText: i18n.t("Quota Monitor")
+            detailsText: {
+                if (root.isRefreshing && !root.hasLoaded)
+                    return i18n.t("Checking subscription usage...");
+                if (root.lastCheckedAt > 0)
+                    return logic.formatCheckedSummary(root.lastCheckedAt, root.nowSec, i18n.effectiveLocale);
+                if (root.loadError)
+                    return i18n.t("Unable to load quota data");
+                return i18n.t("Subscription rate limits");
+            }
+
+            headerActions: Component {
+                DRefreshButton {
+                    busy: root.isRefreshing
+                    tooltipText: i18n.t("Refresh quota")
+                    onClicked: root.refresh()
+                }
+            }
+
+            Flickable {
+                width: parent.width
+                implicitHeight: Math.min(popoutBody.implicitHeight, 560)
+                contentWidth: width
+                contentHeight: popoutBody.implicitHeight
+                interactive: contentHeight > height
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+
+                Column {
+                    id: popoutBody
+                    width: parent.width
+                    spacing: Theme.spacingM
+
+                    // Error banner (shown on script/JSON failure; cached services if any still show below)
+                    Rectangle {
+                        visible: root.loadError !== ""
+                        width: parent.width
+                        implicitHeight: errorRow.implicitHeight + Theme.spacingM * 2
+                        radius: Theme.cornerRadiusM
+                        color: Theme.withAlpha(Theme.error, 0.14)
+                        border.width: Theme.outlineWidth
+                        border.color: Theme.withAlpha(Theme.error, 0.4)
+
+                        Row {
+                            id: errorRow
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.margins: Theme.spacingM
+                            spacing: Theme.spacingS
+
+                            DIcon {
+                                name: "error_outline"
+                                size: Theme.iconSizeSmall + 2
+                                color: Theme.error
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            Column {
+                                width: parent.width - Theme.iconSizeSmall - Theme.spacingS - 4
+                                spacing: 2
+
+                                StyledText {
+                                    width: parent.width
+                                    text: i18n.t("Failed to refresh quota")
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    font.weight: Theme.fontWeightMedium
+                                    color: Theme.error
+                                }
+
+                                StyledText {
+                                    width: parent.width
+                                    text: root.localizedLoadError
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: Theme.surfaceText
+                                    wrapMode: Text.WordWrap
+                                }
+                            }
+                        }
+                    }
+
+                    // Notice when custom mode has no windows selected for the bar (popout still shows all services)
+                    Rectangle {
+                        visible: root.isCustomEmptySelection
+                        width: parent.width
+                        implicitHeight: customEmptyRow.implicitHeight + Theme.spacingS * 2
+                        radius: Theme.cornerRadiusM
+                        color: Theme.withAlpha(Theme.info, 0.12)
+                        border.width: Theme.outlineWidth
+                        border.color: Theme.withAlpha(Theme.info, 0.32)
+
+                        Row {
+                            id: customEmptyRow
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.margins: Theme.spacingS
+                            spacing: Theme.spacingS
+
+                            DIcon {
+                                name: "tune"
+                                size: Theme.iconSizeSmall + 2
+                                color: Theme.info
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            Column {
+                                width: parent.width - Theme.iconSizeSmall - Theme.spacingS - 4
+                                spacing: 2
+
+                                StyledText {
+                                    width: parent.width
+                                    text: i18n.t("No bar windows selected")
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    font.weight: Theme.fontWeightMedium
+                                    color: Theme.surfaceText
+                                }
+
+                                StyledText {
+                                    width: parent.width
+                                    text: i18n.t("Custom bar mode is active with no windows checked. Select one or more windows in plugin settings to show them in the bar.")
+                                    font.pixelSize: Theme.fontSizeXSmall
+                                    color: Theme.surfaceVariantText
+                                    wrapMode: Text.WordWrap
+                                }
+                            }
+                        }
+                    }
+
+                    // Initial loading state
+                    Rectangle {
+                        visible: !root.hasLoaded && root.isRefreshing
+                        width: parent.width
+                        implicitHeight: loadingRow.implicitHeight + Theme.spacingL * 2
+                        radius: Theme.cornerRadiusL
+                        color: Theme.cardSurface
+                        border.width: Theme.outlineWidth
+                        border.color: Theme.outlineVariant
+
+                        Row {
+                            id: loadingRow
+                            anchors.centerIn: parent
+                            spacing: Theme.spacingS
+
+                            DSpinner {
+                                size: Theme.iconSizeSmall
+                                color: Theme.primary
+                                running: parent.parent.visible
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            StyledText {
+                                text: i18n.t("Loading subscription quota...")
+                                font.pixelSize: Theme.fontSizeMedium
+                                color: Theme.surfaceVariantText
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+                    }
+
+                    // Empty state
+                    Rectangle {
+                        visible: root.hasLoaded && root.services.length === 0 && root.loadError === ""
+                        width: parent.width
+                        implicitHeight: emptyCol.implicitHeight + Theme.spacingL * 2
+                        radius: Theme.cornerRadiusL
+                        color: Theme.cardSurface
+                        border.width: Theme.outlineWidth
+                        border.color: Theme.outlineVariant
+
+                        Column {
+                            id: emptyCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.margins: Theme.spacingL
+                            spacing: Theme.spacingS
+
+                            DIcon {
+                                name: "hourglass_empty"
+                                size: Theme.iconSize
+                                color: Theme.surfaceVariantText
+                                anchors.horizontalCenter: parent.horizontalCenter
+                            }
+
+                            StyledText {
+                                width: parent.width
+                                text: i18n.t("No quota services detected")
+                                font.pixelSize: Theme.fontSizeMedium
+                                font.weight: Theme.fontWeightMedium
+                                color: Theme.surfaceText
+                                horizontalAlignment: Text.AlignHCenter
+                            }
+
+                            StyledText {
+                                width: parent.width
+                                text: i18n.t("Sign in to Codex, or enable status line reporting in Claude Code or Antigravity, then refresh.")
+                                font.pixelSize: Theme.fontSizeSmall
+                                color: Theme.surfaceVariantText
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+                    }
+
+                    // All detected services & ALL windows (always full in popout)
+                    Repeater {
+                        model: root.services
+
+                        Rectangle {
+                            id: serviceCard
+                            required property var modelData
+
+                            readonly property color svcAccent: root.serviceAccentColor(modelData.id)
+
+                            width: parent.width
+                            implicitHeight: cardCol.implicitHeight + Theme.spacingM * 2
+                            radius: Theme.cornerRadiusL
+                            color: Theme.cardSurface
+                            border.width: Theme.outlineWidth
+                            border.color: Theme.outlineVariant
+
+                            Column {
+                                id: cardCol
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: Theme.spacingM
+                                spacing: Theme.spacingS
+
+                                // Service header with real SVG logo
+                                Item {
+                                    width: parent.width
+                                    height: Math.max(serviceTitleRow.implicitHeight, statusPill.implicitHeight)
+
+                                    Row {
+                                        id: serviceTitleRow
+                                        anchors.left: parent.left
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        spacing: Theme.spacingS
+
+                                        Rectangle {
+                                            width: 28
+                                            height: 28
+                                            radius: Theme.cornerRadiusS
+                                            color: Theme.withAlpha(serviceCard.svcAccent, 0.14)
+                                            anchors.verticalCenter: parent.verticalCenter
+
+                                            QuotaServiceLogo {
+                                                anchors.centerIn: parent
+                                                serviceId: serviceCard.modelData.id
+                                                size: 18
+                                                serviceStatus: serviceCard.modelData.status
+                                                fallbackColor: serviceCard.svcAccent
+                                            }
+                                        }
+
+                                        Column {
+                                            spacing: 1
+                                            anchors.verticalCenter: parent.verticalCenter
+
+                                            Row {
+                                                spacing: Theme.spacingXS
+
+                                                StyledText {
+                                                    text: serviceCard.modelData.name
+                                                    font.pixelSize: Theme.fontSizeMedium
+                                                    font.weight: Theme.fontWeightBold
+                                                    color: Theme.surfaceText
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                }
+
+                                                Rectangle {
+                                                    visible: root.isServiceFocusedInBar(serviceCard.modelData.id)
+                                                        && (root.services.length > 1 || root.serviceMode === "custom")
+                                                    radius: height / 2
+                                                    color: Theme.chipSurface
+                                                    implicitWidth: barTagText.implicitWidth + Theme.spacingS
+                                                    implicitHeight: barTagText.implicitHeight + 4
+                                                    anchors.verticalCenter: parent.verticalCenter
+
+                                                    StyledText {
+                                                        id: barTagText
+                                                        anchors.centerIn: parent
+                                                        text: i18n.tCtx("popoutBadge", "Bar")
+                                                        font.pixelSize: Theme.fontSizeXSmall
+                                                        font.weight: Theme.fontWeightMedium
+                                                        color: Theme.surfaceVariantText
+                                                    }
+                                                }
+                                            }
+
+                                            StyledText {
+                                                text: logic.formatUpdatedSummary(serviceCard.modelData.updatedAt, root.nowSec, i18n.effectiveLocale)
+                                                font.pixelSize: Theme.fontSizeXSmall
+                                                color: Theme.surfaceVariantText
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        id: statusPill
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        radius: height / 2
+                                        color: root.statusChipBg(serviceCard.modelData.status)
+                                        implicitWidth: statusPillText.implicitWidth + Theme.spacingS * 2
+                                        implicitHeight: statusPillText.implicitHeight + 6
+
+                                        StyledText {
+                                            id: statusPillText
+                                            anchors.centerIn: parent
+                                            text: logic.statusLabel(serviceCard.modelData.status, i18n.effectiveLocale)
+                                            font.pixelSize: Theme.fontSizeXSmall
+                                            font.weight: Theme.fontWeightMedium
+                                            color: root.statusChipFg(serviceCard.modelData.status)
+                                        }
+                                    }
+                                }
+
+                                // Localized backend status message
+                                StyledText {
+                                    visible: serviceCard.modelData.message !== ""
+                                        && (serviceCard.modelData.status !== "ok" || !serviceCard.modelData.hasWindows)
+                                    width: parent.width
+                                    text: i18n.tMessage(serviceCard.modelData.message)
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: serviceCard.modelData.status === "stale"
+                                        ? Theme.warning
+                                        : Theme.surfaceVariantText
+                                    wrapMode: Text.WordWrap
+                                }
+
+                                // All quota windows for this service
+                                Repeater {
+                                    model: serviceCard.modelData.windows
+
+                                    Rectangle {
+                                        id: windowTile
+                                        required property var modelData
+
+                                        readonly property real remPct: modelData.remainingPercent
+                                        readonly property real usedPct: modelData.usedPercent
+                                        readonly property color fillCol: root.remainingColor(
+                                            serviceCard.modelData.status,
+                                            remPct,
+                                            serviceCard.modelData.id
+                                        )
+                                        readonly property string friendlyTitle: logic.windowFriendlyName(
+                                            serviceCard.modelData.id,
+                                            modelData.label,
+                                            modelData.minutes,
+                                            i18n.effectiveLocale
+                                        )
+                                        readonly property bool pinnedInBar: root.serviceMode === "custom"
+                                            && root.isWindowPinnedInBar(modelData.id)
+
+                                        width: parent.width
+                                        implicitHeight: windowCol.implicitHeight + Theme.spacingS * 2
+                                        radius: Theme.cornerRadiusM
+                                        color: Theme.chipSurface
+
+                                        Column {
+                                            id: windowCol
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.top: parent.top
+                                            anchors.margins: Theme.spacingS
+                                            spacing: Theme.spacingXS + 2
+
+                                            // Label + remaining / used readout
+                                            Item {
+                                                width: parent.width
+                                                height: Math.max(winLabelRow.implicitHeight, winPctRow.implicitHeight)
+
+                                                Row {
+                                                    id: winLabelRow
+                                                    anchors.left: parent.left
+                                                    anchors.right: winPctRow.left
+                                                    anchors.rightMargin: Theme.spacingS
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    spacing: Theme.spacingXS
+
+                                                    Rectangle {
+                                                        id: winGroupBadge
+                                                        visible: windowTile.modelData.modelGroupBadge !== ""
+                                                        radius: Theme.cornerRadiusXS
+                                                        color: Theme.withAlpha(Theme.primary, 0.14)
+                                                        implicitWidth: groupTagText.implicitWidth + 8
+                                                        implicitHeight: groupTagText.implicitHeight + 4
+                                                        anchors.verticalCenter: parent.verticalCenter
+
+                                                        StyledText {
+                                                            id: groupTagText
+                                                            anchors.centerIn: parent
+                                                            text: windowTile.modelData.modelGroupBadge
+                                                            font.pixelSize: Theme.fontSizeXSmall
+                                                            font.weight: Theme.fontWeightBold
+                                                            color: Theme.primary
+                                                        }
+                                                    }
+
+                                                    Rectangle {
+                                                        id: winDurationBadge
+                                                        visible: windowTile.modelData.durationLabel !== ""
+                                                        radius: Theme.cornerRadiusXS
+                                                        color: Theme.withAlpha(windowTile.fillCol, 0.16)
+                                                        implicitWidth: shortTag.implicitWidth + 10
+                                                        implicitHeight: shortTag.implicitHeight + 4
+                                                        anchors.verticalCenter: parent.verticalCenter
+
+                                                        StyledText {
+                                                            id: shortTag
+                                                            anchors.centerIn: parent
+                                                            text: windowTile.modelData.durationLabel
+                                                            font.pixelSize: Theme.fontSizeXSmall
+                                                            font.family: Theme.monoFontFamily
+                                                            font.weight: Theme.fontWeightBold
+                                                            color: windowTile.fillCol
+                                                        }
+                                                    }
+
+                                                    StyledText {
+                                                        text: windowTile.friendlyTitle
+                                                        width: Math.max(
+                                                            0,
+                                                            winLabelRow.width
+                                                                - (winGroupBadge.visible ? (winGroupBadge.width + winLabelRow.spacing) : 0)
+                                                                - (winDurationBadge.visible ? (winDurationBadge.width + winLabelRow.spacing) : 0)
+                                                                - (winPinnedDot.visible ? (winPinnedDot.width + winLabelRow.spacing) : 0)
+                                                        )
+                                                        elide: Text.ElideRight
+                                                        maximumLineCount: 1
+                                                        font.pixelSize: Theme.fontSizeSmall
+                                                        font.weight: Theme.fontWeightMedium
+                                                        color: Theme.surfaceText
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+
+                                                    DIcon {
+                                                        id: winPinnedDot
+                                                        visible: windowTile.pinnedInBar
+                                                        name: "push_pin"
+                                                        size: Theme.fontSizeSmall
+                                                        color: Theme.primary
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+                                                }
+
+                                                Row {
+                                                    id: winPctRow
+                                                    anchors.right: parent.right
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    spacing: Theme.spacingXS
+
+                                                    StyledText {
+                                                        text: i18n.t("%1 left", [logic.formatPercentDetailed(windowTile.remPct)])
+                                                        font.pixelSize: Theme.fontSizeSmall
+                                                        font.family: Theme.monoFontFamily
+                                                        font.weight: Theme.fontWeightBold
+                                                        color: windowTile.fillCol
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+
+                                                    StyledText {
+                                                        text: i18n.t("(%1 used)", [logic.formatPercentDetailed(windowTile.usedPct)])
+                                                        font.pixelSize: Theme.fontSizeXSmall
+                                                        font.family: Theme.monoFontFamily
+                                                        color: Theme.surfaceVariantText
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+                                                }
+                                            }
+
+                                            // Progress bar (remaining quota)
+                                            Rectangle {
+                                                width: parent.width
+                                                height: 6
+                                                radius: height / 2
+                                                color: Theme.withAlpha(windowTile.fillCol, 0.2)
+                                                clip: true
+
+                                                Rectangle {
+                                                    anchors.left: parent.left
+                                                    anchors.top: parent.top
+                                                    anchors.bottom: parent.bottom
+                                                    width: Math.round(parent.width * (windowTile.remPct / 100))
+                                                    radius: height / 2
+                                                    color: windowTile.fillCol
+                                                    opacity: serviceCard.modelData.status === "stale" ? 0.78 : 1.0
+
+                                                    Behavior on width {
+                                                        enabled: !Theme.reduceMotion
+                                                        NumberAnimation {
+                                                            duration: Theme.shortDuration
+                                                            easing.type: Easing.OutCubic
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            // Reset timestamp + raw bucket tag (if labeled & distinct from title)
+                                            Item {
+                                                width: parent.width
+                                                height: Math.max(resetRow.implicitHeight, bucketTagText.implicitHeight)
+
+                                                Row {
+                                                    id: resetRow
+                                                    anchors.left: parent.left
+                                                    anchors.right: bucketTagText.visible ? bucketTagText.left : parent.right
+                                                    anchors.rightMargin: bucketTagText.visible ? Theme.spacingS : 0
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    spacing: Theme.spacingXS
+
+                                                    DIcon {
+                                                        name: "schedule"
+                                                        size: Theme.fontSizeSmall + 1
+                                                        color: Theme.surfaceVariantText
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+
+                                                    StyledText {
+                                                        text: logic.formatResetSummary(windowTile.modelData.resetsAt, root.nowSec, i18n.effectiveLocale)
+                                                        font.pixelSize: Theme.fontSizeXSmall
+                                                        color: Theme.surfaceVariantText
+                                                        elide: Text.ElideRight
+                                                        width: Math.max(0, resetRow.width - Theme.fontSizeSmall - Theme.spacingXS - 2)
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+                                                }
+
+                                                StyledText {
+                                                    id: bucketTagText
+                                                    visible: windowTile.modelData.hasLabel && windowTile.modelData.label !== windowTile.friendlyTitle
+                                                    anchors.right: parent.right
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: windowTile.modelData.label
+                                                    font.pixelSize: Theme.fontSizeXSmall
+                                                    font.family: Theme.monoFontFamily
+                                                    color: Theme.surfaceVariantText
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
