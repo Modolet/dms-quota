@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +13,12 @@ import time
 
 
 APPROVED_VERSION = b"1.5.13"
+RETRY_DELAYS = (300, 600, 1200, 1710)
+RETRY_JITTER = 90
+
+
+class UsageError(Exception):
+    pass
 
 
 def load_quota():
@@ -78,7 +85,7 @@ def statusline_payload(raw, max_bytes):
 def run_usage():
     cli = shutil.which("agy")
     if not cli:
-        raise SystemExit("Antigravity CLI was not found on PATH.")
+        raise UsageError("Antigravity CLI was not found on PATH.")
     cli = Path(cli).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="agy-usage-", dir="/tmp") as work:
         options = {
@@ -87,12 +94,72 @@ def run_usage():
         }
         version = subprocess.run([cli, "--version"], timeout=5, **options)
         if version.stdout.strip() != APPROVED_VERSION:
-            raise SystemExit("Antigravity CLI version 1.5.13 is required.")
+            raise UsageError("Antigravity CLI version 1.5.13 is required.")
         result = subprocess.run(
             [cli, "--disable-slash-commands=false", "--output-format", "json", "-p", "/usage"],
             timeout=30, **options,
         )
         return result.stdout
+
+
+def antigravity_running(proc):
+    uid = os.getuid()
+    for process in proc.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            if process.stat().st_uid != uid:
+                continue
+            executable = Path((process / "exe").readlink()).name
+            if executable not in {"agy", "antigravity"}:
+                continue
+            # The command name in stat can contain spaces or parentheses.
+            fields = (process / "stat").read_bytes().rsplit(b")", 1)[-1].split()
+            if len(fields) < 5 or fields[0] in {b"T", b"t", b"Z", b"X", b"x"}:
+                continue
+            argv = (process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+            if executable == "agy":
+                terminal = int(fields[4])
+                stdin = process / "fd/0"
+                # A piped prompt can still have a controlling terminal.
+                if not terminal or (
+                    stdin.stat().st_rdev != terminal and stdin.readlink() != Path("/dev/tty")
+                ):
+                    continue
+        except OSError:
+            # Process exit and permission changes can race with the scan.
+            continue
+        if not argv[0]:
+            continue
+        if executable == "antigravity":
+            if not any(arg == b"--type" or arg.startswith(b"--type=") for arg in argv[1:]):
+                return True
+        else:
+            # agy uses -p/--print for one-shot prompts, even inside a PTY.
+            args = argv[1:]
+            if b"--" in args:
+                args = args[:args.index(b"--")]
+            if not any(arg.startswith(b"-p") or arg.split(b"=", 1)[0] in {
+                b"--print", b"--help", b"--version", b"-h",
+            } for arg in args):
+                return True
+    return False
+
+
+def cache_is_fresh(quota, path, now):
+    cached = quota.read_cache(path)
+    updated = quota.positive_int(cached.get("updatedAt"))
+    items = cached.get("windows")
+    if updated is None or not 0 <= now - updated < quota.STATUSLINE_TTL or not isinstance(items, list):
+        return False
+    windows = []
+    for value in items:
+        item = quota.obj(value)
+        window = quota.antigravity_window(item.get("label"), item.get("usedPercent"), item.get("resetsAt"))
+        if window is not None:
+            windows.append(window)
+    # cached_statusline hides expired buckets, which can leave a partial report marked ok.
+    return bool(windows) and len(quota.active_windows(windows, now)) == len(windows)
 
 
 def cache_generation(path):
@@ -103,32 +170,58 @@ def cache_generation(path):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
-def refresh(quota):
+def refresh(quota, proc):
     directory = quota.cache_directory()
     path = directory / "antigravity.json"
-    lock_fd = quota.open_private(directory / "antigravity.lock", os.O_CREAT | os.O_RDWR)
-    with os.fdopen(lock_fd, "rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH)
-        current = quota.cached_statusline("antigravity", path, int(time.time()))
-        if current and current["status"] == "ok":
+    retry_path = directory / "antigravity-retry.json"
+    flags = os.O_CREAT | os.O_RDWR
+    refresh_fd = quota.open_private(directory / "antigravity-refresh.lock", flags)
+    with os.fdopen(refresh_fd, "rb") as refresh_lock:
+        try:
+            fcntl.flock(refresh_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
             return
-        before = cache_generation(path)
-        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock_fd = quota.open_private(directory / "antigravity.lock", flags)
+        with os.fdopen(lock_fd, "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            now = int(time.time())
+            if cache_is_fresh(quota, path, now):
+                return
+            before = cache_generation(path)
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
-        payload = statusline_payload(run_usage(), quota.MAX_PAYLOAD)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        # The statusLine handler replaces the cache atomically under this lock.
-        if cache_generation(path) != before:
-            return
-        now = int(time.time())
-        windows = quota.active_windows(quota.antigravity_windows(payload), now)
-        if not windows:
-            raise ValueError
-        quota.write_cache(path, {"updatedAt": now, "windows": windows})
+            retry = quota.read_cache(retry_path)
+            retry_at = quota.positive_int(retry.get("retryAt")) or 0
+            if 0 < retry_at - now <= RETRY_DELAYS[-1] + RETRY_JITTER or not antigravity_running(proc):
+                return
+
+            try:
+                payload = statusline_payload(run_usage(), quota.MAX_PAYLOAD)
+                now = int(time.time())
+                windows = quota.active_windows(quota.antigravity_windows(payload), now)
+                if not windows:
+                    raise ValueError
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                # The statusLine handler replaces the cache atomically under this lock.
+                if cache_generation(path) == before:
+                    quota.write_cache(path, {"updatedAt": now, "windows": windows})
+            except (OSError, subprocess.SubprocessError, ValueError, RecursionError, UsageError):
+                previous = quota.positive_int(retry.get("failures")) or 0
+                failures = min(previous + 1, len(RETRY_DELAYS))
+                delay = RETRY_DELAYS[failures - 1] + random.randint(0, RETRY_JITTER)
+                quota.write_cache(retry_path, {"failures": failures, "retryAt": int(time.time()) + delay})
+                raise
+            retry_path.unlink(missing_ok=True)
+
+
+def main(proc=Path("/proc")):
+    try:
+        refresh(load_quota(), proc)
+    except UsageError as error:
+        raise SystemExit(str(error)) from None
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        raise SystemExit("The headless Antigravity quota refresh failed.") from None
 
 
 if __name__ == "__main__":
-    try:
-        refresh(load_quota())
-    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
-        raise SystemExit("The headless Antigravity quota refresh failed.") from None
+    main()

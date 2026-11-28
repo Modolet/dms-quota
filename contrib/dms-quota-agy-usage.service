@@ -1,5 +1,5 @@
 [Unit]
-Description=Collect a personal Antigravity CLI quota report
+Description=Refresh stale quota while Antigravity is active
 
 [Service]
 Type=oneshot
@@ -8,5 +8,5 @@ Environment=BROWSER=/run/current-system/sw/bin/false
 UnsetEnvironment=DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS GEMINI_API_KEY GOOGLE_API_KEY
 StandardInput=null
 UMask=0077
-TimeoutStartSec=40s
+TimeoutStartSec=45s
 Restart=no
