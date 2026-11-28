@@ -24,6 +24,8 @@ var ZH_CN = {
     // Service status labels
     "OK": "正常",
     "Stale": "待更新",
+    "Last recorded": "上次记录",
+    "Not running": "未运行",
     "Unavailable": "不可用",
     "Waiting": "等待中",
     "No data": "暂无数据",

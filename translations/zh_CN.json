@@ -53,6 +53,12 @@
   "Stale": {
     "Stale": "待更新"
   },
+  "Last recorded": {
+    "Last recorded": "上次记录"
+  },
+  "Not running": {
+    "Not running": "未运行"
+  },
   "Unavailable": {
     "Unavailable": "不可用"
   },

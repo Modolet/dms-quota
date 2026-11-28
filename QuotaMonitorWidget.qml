@@ -121,6 +121,8 @@ PluginComponent {
     function remainingColor(serviceStatus, remainingPercent, serviceId) {
         if (serviceStatus === "unavailable")
             return Theme.onSurface_38;
+        if (serviceStatus === "inactive")
+            return Theme.surfaceVariantText;
         if (remainingPercent <= 10)
             return Theme.error;
         if (remainingPercent <= 20 || serviceStatus === "stale")
@@ -133,6 +135,8 @@ PluginComponent {
             return Theme.withAlpha(Theme.success, 0.16);
         if (status === "stale")
             return Theme.withAlpha(Theme.warning, 0.18);
+        if (status === "inactive")
+            return Theme.withAlpha(Theme.onSurface_38, 0.16);
         return Theme.withAlpha(Theme.error, 0.16);
     }
 
@@ -141,6 +145,8 @@ PluginComponent {
             return Theme.success;
         if (status === "stale")
             return Theme.warning;
+        if (status === "inactive")
+            return Theme.surfaceVariantText;
         return Theme.error;
     }
 
@@ -676,11 +682,11 @@ PluginComponent {
                         }
                     }
 
-                    // Unavailable / no-windows fallback for legacy service group with 0 windows
+                    // Unavailable / inactive no-windows fallback for legacy service group with 0 windows
                     QuotaIndicator {
                         visible: hGroupRow.groupEntries.length === 0
                         windowData: null
-                        serviceStatus: "unavailable"
+                        serviceStatus: hGroupRow.modelData.status || "unavailable"
                         indicatorStyle: root.indicatorStyle
                         showText: root.showText
                         showWindowLabel: root.showWindowLabel
@@ -788,7 +794,7 @@ PluginComponent {
                     QuotaIndicator {
                         visible: vGroupCol.groupEntries.length === 0
                         windowData: null
-                        serviceStatus: "unavailable"
+                        serviceStatus: vGroupCol.modelData.status || "unavailable"
                         indicatorStyle: root.indicatorStyle
                         showText: root.showText
                         showWindowLabel: root.showWindowLabel
@@ -1053,7 +1059,9 @@ PluginComponent {
                                             width: 28
                                             height: 28
                                             radius: Theme.cornerRadiusS
-                                            color: Theme.withAlpha(serviceCard.svcAccent, 0.14)
+                                            color: serviceCard.modelData.status === "inactive"
+                                                ? Theme.chipSurface
+                                                : Theme.withAlpha(serviceCard.svcAccent, 0.14)
                                             anchors.verticalCenter: parent.verticalCenter
 
                                             QuotaServiceLogo {
@@ -1101,7 +1109,15 @@ PluginComponent {
                                             }
 
                                             StyledText {
-                                                text: logic.formatUpdatedSummary(serviceCard.modelData.updatedAt, root.nowSec, i18n.effectiveLocale)
+                                                readonly property string subtitleText: logic.formatServiceUpdatedSummary(
+                                                    serviceCard.modelData.status,
+                                                    serviceCard.modelData.hasWindows,
+                                                    serviceCard.modelData.updatedAt,
+                                                    root.nowSec,
+                                                    i18n.effectiveLocale
+                                                )
+                                                visible: subtitleText !== ""
+                                                text: subtitleText
                                                 font.pixelSize: Theme.fontSizeXSmall
                                                 color: Theme.surfaceVariantText
                                             }
@@ -1120,7 +1136,11 @@ PluginComponent {
                                         StyledText {
                                             id: statusPillText
                                             anchors.centerIn: parent
-                                            text: logic.statusLabel(serviceCard.modelData.status, i18n.effectiveLocale)
+                                            text: logic.statusLabel(
+                                                serviceCard.modelData.status,
+                                                i18n.effectiveLocale,
+                                                serviceCard.modelData.hasWindows
+                                            )
                                             font.pixelSize: Theme.fontSizeXSmall
                                             font.weight: Theme.fontWeightMedium
                                             color: root.statusChipFg(serviceCard.modelData.status)
@@ -1130,7 +1150,8 @@ PluginComponent {
 
                                 // Localized backend status message
                                 StyledText {
-                                    visible: serviceCard.modelData.message !== ""
+                                    visible: serviceCard.modelData.status !== "inactive"
+                                        && serviceCard.modelData.message !== ""
                                         && (serviceCard.modelData.status !== "ok" || !serviceCard.modelData.hasWindows)
                                     width: parent.width
                                     text: i18n.tMessage(serviceCard.modelData.message)
@@ -1195,7 +1216,9 @@ PluginComponent {
                                                         id: winGroupBadge
                                                         visible: windowTile.modelData.modelGroupBadge !== ""
                                                         radius: Theme.cornerRadiusXS
-                                                        color: Theme.withAlpha(Theme.primary, 0.14)
+                                                        color: serviceCard.modelData.status === "inactive"
+                                                            ? Theme.withAlpha(Theme.surfaceVariantText, 0.14)
+                                                            : Theme.withAlpha(Theme.primary, 0.14)
                                                         implicitWidth: groupTagText.implicitWidth + 8
                                                         implicitHeight: groupTagText.implicitHeight + 4
                                                         anchors.verticalCenter: parent.verticalCenter
@@ -1206,7 +1229,9 @@ PluginComponent {
                                                             text: windowTile.modelData.modelGroupBadge
                                                             font.pixelSize: Theme.fontSizeXSmall
                                                             font.weight: Theme.fontWeightBold
-                                                            color: Theme.primary
+                                                            color: serviceCard.modelData.status === "inactive"
+                                                                ? Theme.surfaceVariantText
+                                                                : Theme.primary
                                                         }
                                                     }
 
@@ -1252,7 +1277,9 @@ PluginComponent {
                                                         visible: windowTile.pinnedInBar
                                                         name: "push_pin"
                                                         size: Theme.fontSizeSmall
-                                                        color: Theme.primary
+                                                        color: serviceCard.modelData.status === "inactive"
+                                                            ? Theme.surfaceVariantText
+                                                            : Theme.primary
                                                         anchors.verticalCenter: parent.verticalCenter
                                                     }
                                                 }
@@ -1297,7 +1324,7 @@ PluginComponent {
                                                     width: Math.round(parent.width * (windowTile.remPct / 100))
                                                     radius: height / 2
                                                     color: windowTile.fillCol
-                                                    opacity: serviceCard.modelData.status === "stale" ? 0.78 : 1.0
+                                                    opacity: (serviceCard.modelData.status === "stale" || serviceCard.modelData.status === "inactive") ? 0.78 : 1.0
 
                                                     Behavior on width {
                                                         enabled: !Theme.reduceMotion

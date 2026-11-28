@@ -71,6 +71,30 @@ PluginSettings {
         return Theme.info;
     }
 
+    function serviceStatusBg(detected, status) {
+        if (!detected)
+            return Theme.withAlpha(Theme.onSurface_38, 0.14);
+        if (status === "ok")
+            return Theme.withAlpha(Theme.success, 0.16);
+        if (status === "stale")
+            return Theme.withAlpha(Theme.warning, 0.18);
+        if (status === "inactive")
+            return Theme.withAlpha(Theme.onSurface_38, 0.16);
+        return Theme.withAlpha(Theme.error, 0.16);
+    }
+
+    function serviceStatusFg(detected, status) {
+        if (!detected)
+            return Theme.surfaceVariantText;
+        if (status === "ok")
+            return Theme.success;
+        if (status === "stale")
+            return Theme.warning;
+        if (status === "inactive")
+            return Theme.surfaceVariantText;
+        return Theme.error;
+    }
+
     function syncFromStorage() {
         currentLanguageMode = root.loadValue("languageMode", "auto") || "auto";
         currentServiceMode = root.loadValue("serviceMode", "auto") || "auto";
@@ -538,7 +562,9 @@ PluginSettings {
                                     QuotaServiceLogo {
                                         serviceId: selectedRow.modelData.serviceId
                                         size: 15
-                                        serviceStatus: selectedRow.modelData.isAvailable ? selectedRow.modelData.liveStatus : "unavailable"
+                                        serviceStatus: selectedRow.modelData.isAvailable
+                                            ? selectedRow.modelData.liveStatus
+                                            : (selectedRow.modelData.liveStatus === "inactive" ? "inactive" : "unavailable")
                                         fallbackColor: root.serviceAccentColor(selectedRow.modelData.serviceId)
                                         anchors.verticalCenter: parent.verticalCenter
                                     }
@@ -565,7 +591,13 @@ PluginSettings {
                                             : "--"
                                         font.pixelSize: Theme.fontSizeXSmall
                                         font.family: Theme.monoFontFamily
-                                        color: selectedRow.modelData.isAvailable ? Theme.primary : Theme.surfaceVariantText
+                                        color: {
+                                            if (!selectedRow.modelData.isAvailable || selectedRow.modelData.liveStatus === "inactive")
+                                                return Theme.surfaceVariantText;
+                                            if (selectedRow.modelData.liveStatus === "stale")
+                                                return Theme.warning;
+                                            return Theme.primary;
+                                        }
                                         anchors.verticalCenter: parent.verticalCenter
                                     }
                                 }
@@ -659,9 +691,10 @@ PluginSettings {
 
                             Rectangle {
                                 radius: height / 2
-                                color: serviceSection.modelData.detected
-                                    ? Theme.withAlpha(Theme.success, 0.16)
-                                    : Theme.withAlpha(Theme.onSurface_38, 0.14)
+                                color: root.serviceStatusBg(
+                                    serviceSection.modelData.detected,
+                                    serviceSection.modelData.status
+                                )
                                 implicitWidth: svcBadgeText.implicitWidth + Theme.spacingS * 1.5
                                 implicitHeight: svcBadgeText.implicitHeight + 4
                                 anchors.verticalCenter: parent.verticalCenter
@@ -670,13 +703,18 @@ PluginSettings {
                                     id: svcBadgeText
                                     anchors.centerIn: parent
                                     text: serviceSection.modelData.detected
-                                        ? logic.statusLabel(serviceSection.modelData.status, i18n.effectiveLocale)
+                                        ? logic.statusLabel(
+                                            serviceSection.modelData.status,
+                                            i18n.effectiveLocale,
+                                            serviceSection.modelData.hasWindows
+                                        )
                                         : i18n.t("No data")
                                     font.pixelSize: Theme.fontSizeXSmall
                                     font.weight: Theme.fontWeightMedium
-                                    color: serviceSection.modelData.detected
-                                        ? (serviceSection.modelData.status === "ok" ? Theme.success : Theme.warning)
-                                        : Theme.surfaceVariantText
+                                    color: root.serviceStatusFg(
+                                        serviceSection.modelData.detected,
+                                        serviceSection.modelData.status
+                                    )
                                 }
                             }
                         }
@@ -831,9 +869,13 @@ PluginSettings {
                                                     font.pixelSize: Theme.fontSizeXSmall
                                                     font.family: winCheckRow.modelData.isAvailable ? Theme.monoFontFamily : Theme.fontFamily
                                                     font.weight: winCheckRow.modelData.isAvailable ? Theme.fontWeightBold : Theme.fontWeightMedium
-                                                    color: winCheckRow.modelData.isAvailable
-                                                        ? (winCheckRow.modelData.liveStatus === "stale" ? Theme.warning : serviceSection.svcAccent)
-                                                        : Theme.surfaceVariantText
+                                                    color: {
+                                                        if (!winCheckRow.modelData.isAvailable || winCheckRow.modelData.liveStatus === "inactive")
+                                                            return Theme.surfaceVariantText;
+                                                        if (winCheckRow.modelData.liveStatus === "stale")
+                                                            return Theme.warning;
+                                                        return serviceSection.svcAccent;
+                                                    }
                                                     anchors.verticalCenter: parent.verticalCenter
                                                 }
                                             }

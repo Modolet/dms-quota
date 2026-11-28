@@ -266,22 +266,36 @@ def statusline_windows(service_id, items):
     return windows
 
 
-def cached_statusline(service_id, path, now):
+def has_antigravity_client(proc):
+    try:
+        import agy_usage
+
+        return agy_usage.antigravity_running(proc)
+    except (OSError, ImportError):
+        return False
+
+
+def cached_statusline(service_id, path, now, *, proc=None):
     cached = read_cache(path)
+    if not cached and not shutil.which(STATUSLINE_SERVICES[service_id]):
+        return None
     updated = positive_int(cached.get("updatedAt"))
     age = now - updated if updated is not None else -1
     name = SERVICE_NAMES[service_id]
     windows = active_windows(statusline_windows(service_id, cached.get("windows")), now)
     if age >= STATUSLINE_MAX_AGE:
         windows = [w for w in windows if service_id == "antigravity" and w["resetsAt"] is not None]
+    if (
+        service_id == "antigravity" and proc is not None
+        and not has_antigravity_client(proc)
+    ):
+        return service(service_id, "inactive", "", updated, windows if age >= 0 else ())
     if age >= 0 and windows:
         status = "ok" if age < STATUSLINE_TTL else "stale"
         message = "Subscription usage" if status == "ok" else f"Waiting for updated {name} usage."
         return service(service_id, status, message, updated, windows)
-    if cached or shutil.which(STATUSLINE_SERVICES[service_id]):
-        source = "Claude Code" if service_id == "claude" else name
-        return service(service_id, "unavailable", f"Waiting for subscription usage from {source}.")
-    return None
+    source = "Claude Code" if service_id == "claude" else name
+    return service(service_id, "unavailable", f"Waiting for subscription usage from {source}.")
 
 
 def cache_generation(path):
@@ -383,7 +397,7 @@ def terminate(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def main():
+def main(*, proc=Path("/proc")):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("mode", nargs="?", choices=[f"{key}-statusline" for key in STATUSLINE_SERVICES])
@@ -405,7 +419,7 @@ def main():
             # Let subprocess.run terminate its child and clean up the working directory.
             signal.signal(signal.SIGTERM, terminate)
             try:
-                refresh_antigravity(directory)
+                refresh_antigravity(directory, proc)
             except (OSError, ImportError):
                 pass
         now = int(time.time())
@@ -417,14 +431,19 @@ def main():
                     codex = service("codex", "unavailable", "Waiting for updated Codex usage.")
             services.append(codex)
         for service_id in STATUSLINE_SERVICES:
-            snapshot = cached_statusline(service_id, directory / f"{service_id}.json", int(time.time()))
+            snapshot = cached_statusline(
+                service_id, directory / f"{service_id}.json", int(time.time()), proc=proc,
+            )
             if snapshot:
                 services.append(snapshot)
     except OSError:
         for service_id, command in {"codex": "codex", **STATUSLINE_SERVICES}.items():
             installed = shutil.which(command)
             if installed and not any(item["id"] == service_id for item in services):
-                services.append(service(service_id, "unavailable", "Quota cache unavailable."))
+                if service_id == "antigravity" and not has_antigravity_client(proc):
+                    services.append(service(service_id, "inactive", ""))
+                else:
+                    services.append(service(service_id, "unavailable", "Quota cache unavailable."))
     print(json.dumps({"services": services}, separators=(",", ":"), allow_nan=False))
 
 

@@ -11,6 +11,7 @@ Item {
     property color fallbackColor: Theme.surfaceVariantText
 
     readonly property bool isUnavailable: serviceStatus === "unavailable"
+    readonly property bool isInactive: serviceStatus === "inactive"
     readonly property bool isStale: serviceStatus === "stale"
     readonly property url logoSource: serviceId ? Qt.resolvedUrl("logos/" + serviceId + ".svg") : ""
     readonly property string fallbackIconName: {
@@ -39,7 +40,7 @@ Item {
         asynchronous: false
         sourceSize.width: Math.max(24, Math.round(root.size * 2))
         sourceSize.height: Math.max(24, Math.round(root.size * 2))
-        opacity: root.isUnavailable ? 0.48 : (root.isStale ? 0.82 : 1.0)
+        opacity: root.isUnavailable ? 0.48 : (root.isInactive ? 0.62 : (root.isStale ? 0.82 : 1.0))
         visible: status === Image.Ready
     }
 
@@ -48,7 +49,7 @@ Item {
         visible: !root.hasLoadedLogo
         name: root.fallbackIconName
         size: Math.max(12, Math.round(root.size))
-        color: root.isUnavailable ? Theme.surfaceVariantText : root.fallbackColor
-        opacity: root.isUnavailable ? 0.6 : (root.isStale ? 0.85 : 1.0)
+        color: (root.isUnavailable || root.isInactive) ? Theme.surfaceVariantText : root.fallbackColor
+        opacity: root.isUnavailable ? 0.6 : (root.isInactive ? 0.68 : (root.isStale ? 0.85 : 1.0))
     }
 }

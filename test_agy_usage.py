@@ -101,9 +101,9 @@ class UsageTests(unittest.TestCase):
     def invoke(self, *args, now=None, payload=None):
         return subprocess.run(
             [sys.executable, "-B", "-c",
-             "from functools import partial\nfrom pathlib import Path\nimport sys, time, quota\n"
-             "quota.refresh_antigravity = partial(quota.refresh_antigravity, proc=Path(sys.argv.pop(1)))\n"
-             "now = int(sys.argv.pop(1))\ntime.time = lambda: now\nquota.main()",
+             "from pathlib import Path\nimport sys, time, quota\n"
+             "proc = Path(sys.argv.pop(1))\nnow = int(sys.argv.pop(1))\n"
+             "time.time = lambda: now\nquota.main(proc=proc)",
              self.proc, str(self.now if now is None else now), *args],
             cwd=self.plugin, env=self.env, input=payload, capture_output=True, timeout=10,
         )
@@ -154,7 +154,12 @@ class UsageTests(unittest.TestCase):
         for args in (["-p", "/usage"], ["-p=/usage"], ["--print", "/usage"], ["--print=/usage"]):
             self.process("/opt/antigravity-cli/bin/agy", ["agy", *args], tty=True)
         self.process("/opt/antigravity/antigravity", ["antigravity", "--type=renderer"])
-        self.refresh()
+        inactive = {
+            "id": "antigravity", "name": "Antigravity", "status": "inactive",
+            "message": "", "updatedAt": None, "windows": [],
+        }
+        self.assertEqual(self.services(self.invoke()), [inactive])
+        self.assertEqual(self.refresh(), [inactive])
         self.assertFalse(self.events.exists())
         self.assertFalse(self.snapshot.exists())
         self.assertFalse(self.retry.exists())
@@ -166,9 +171,36 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(self.snapshot.read_bytes(), original)
 
         self.process("/opt/antigravity/antigravity", ["antigravity", "--ozone-platform-hint=auto"])
-        self.refresh()
+        panel, = self.refresh()
+        self.assertEqual(panel["status"], "ok")
         self.assertEqual(self.events.read_text().splitlines(), ["--version", "--disable-slash-commands=false"])
         self.assertEqual(json.loads(self.snapshot.read_bytes())["updatedAt"], self.now)
+
+    def test_inactive_panel_preserves_snapshot_until_windows_expire(self):
+        weekly = {"label": "gemini-weekly", "minutes": 10080, "usedPercent": 25,
+                  "resetsAt": self.reset}
+        no_reset = {"label": "3p-5h", "minutes": 300, "usedPercent": 50, "resetsAt": None}
+        self.write_snapshot(self.now, [
+            weekly, no_reset,
+            {"label": "gemini-5h", "usedPercent": 20, "resetsAt": self.now},
+        ])
+        original = self.snapshot.read_bytes()
+        for now, windows in ((self.now, [weekly, no_reset]), (self.now + 3600, [weekly]),
+                             (self.reset, [])):
+            with self.subTest(now=now):
+                panel, = self.services(self.invoke(now=now))
+                self.assertEqual(panel, {
+                    "id": "antigravity", "name": "Antigravity", "status": "inactive",
+                    "message": "", "updatedAt": self.now, "windows": windows,
+                })
+                self.assertEqual(self.refresh(now), [panel])
+        self.assertEqual(self.snapshot.read_bytes(), original)
+
+        self.launch_cli()
+        for now, status in ((self.now, "ok"), (self.now + 3600, "stale"), (self.reset, "unavailable")):
+            with self.subTest(status=status):
+                panel, = self.services(self.invoke(now=now))
+                self.assertEqual(panel["status"], status)
 
     def test_reset_boundary_refreshes_even_when_other_buckets_are_fresh(self):
         self.launch_cli()

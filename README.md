@@ -204,6 +204,7 @@ systemctl --user disable --now dms-quota-agy-usage.timer && rm -f "${XDG_CONFIG_
   - **Codex**：由 `quota.py` 按需向本地 `codex app-server` 查询；正常结果缓存 60 秒，失败或不可用时退避 180 秒。
   - **Claude Code**：依赖会话期间触发 `statusLine` 被动更新缓存（插件后台**不启动 `claude` 进程，也不直接访问 Claude 服务**），按额度数值或重置时间最近一次变化计时。
   - **Antigravity**：默认依赖官方 `statusLine` 被动更新缓存（**不启动 `agy` 进程**），按 CLI 最近一次回报有效额度计时（最多每分钟写一次相同数据）。仅当用户在 DMS 插件设置中主动开启内置按需刷新开关时，插件才会在 90–180 秒随机检查中确认缓存已满 15 分钟或桶已重置且存在真实活跃客户端后，调用 `agy -p /usage` 补全缓存。
+  - **Antigravity 未运行**：没有交互式 `agy` 会话或 Antigravity GUI 主进程时，面板将已列出的 Antigravity 标为未运行，有缓存时仍显示符合过期规则的额度窗口和更新时间。
   - **陈旧与过期策略**：Claude Code 与 Antigravity 缓存 15 分钟内视为最新（`ok`），15–60 分钟标记为陈旧（`stale`），超过 60 分钟时，Antigravity 仍显示有明确重置时间的窗口上次报告的值，并标为待更新，直到窗口重置。其余旧数据停止展示。
 - **剩余与重置**：
   - 状态栏与展开面板将上游已用比例统一换算为**剩余额度百分比**（`100% - 已用%`），分别标注 `5h` 与周（`7d` / Weekly）窗口，并显示各自的重置时间与最近更新时间。

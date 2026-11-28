@@ -24,6 +24,7 @@ Item {
 
     readonly property bool isRing: indicatorStyle === "ring"
     readonly property bool isStale: serviceStatus === "stale"
+    readonly property bool isInactive: serviceStatus === "inactive"
     readonly property bool isMissing: Boolean(windowData && windowData.missing)
     readonly property bool isUnavailable: serviceStatus === "unavailable" || !windowData || isMissing
     readonly property bool hasLabel: Boolean(windowData && windowData.hasLabel)
@@ -31,7 +32,7 @@ Item {
     readonly property real remainingRatio: isUnavailable ? 0 : (remainingPercent / 100)
     readonly property string displayLabel: {
         if (!windowData)
-            return "--";
+            return "";
         if (compactLayout)
             return windowData.compactLabel || windowData.barLabel || windowData.shortLabel || "--";
         return windowData.barLabel || windowData.shortLabel || "--";
@@ -47,6 +48,8 @@ Item {
     readonly property color meterColor: {
         if (isUnavailable)
             return Theme.onSurface_38;
+        if (isInactive)
+            return Theme.surfaceVariantText;
         if (remainingPercent <= 10)
             return Theme.error;
         if (remainingPercent <= 20 || isStale)
@@ -55,7 +58,7 @@ Item {
     }
 
     readonly property color valueTextColor: {
-        if (isUnavailable)
+        if (isUnavailable || isInactive)
             return Theme.surfaceVariantText;
         if (remainingPercent <= 10)
             return Theme.error;
@@ -66,7 +69,7 @@ Item {
 
     readonly property color trackColor: isUnavailable
         ? Theme.onSurface_12
-        : Theme.withAlpha(meterColor, 0.24)
+        : Theme.withAlpha(meterColor, isInactive ? 0.2 : 0.24)
 
     readonly property real ringDiameter: {
         if (compactLayout)
@@ -170,7 +173,7 @@ Item {
                     width: Math.round(parent.width * root.remainingRatio)
                     radius: height / 2
                     color: root.meterColor
-                    opacity: root.isStale ? 0.78 : 1.0
+                    opacity: (root.isStale || root.isInactive) ? 0.78 : 1.0
 
                     Behavior on width {
                         enabled: !Theme.reduceMotion
@@ -199,7 +202,7 @@ Item {
                 strokeWidth: root.ringStroke
                 ringColor: root.meterColor
                 trackColor: root.trackColor
-                opacity: root.isStale ? 0.8 : 1.0
+                opacity: (root.isStale || root.isInactive) ? 0.8 : 1.0
                 anchors.verticalCenter: parent.verticalCenter
 
                 StyledText {
@@ -211,7 +214,7 @@ Item {
                     text: root.showWindowLabel ? root.ringLabel : (root.isUnavailable ? "--" : Math.round(root.remainingPercent))
                     font.pixelSize: root.ringInnerFont
                     font.weight: Theme.fontWeightBold
-                    color: root.isUnavailable ? Theme.surfaceVariantText : Theme.surfaceText
+                    color: (root.isUnavailable || root.isInactive) ? Theme.surfaceVariantText : Theme.surfaceText
                 }
             }
 
@@ -293,7 +296,7 @@ Item {
                     width: Math.round(parent.width * root.remainingRatio)
                     radius: height / 2
                     color: root.meterColor
-                    opacity: root.isStale ? 0.78 : 1.0
+                    opacity: (root.isStale || root.isInactive) ? 0.78 : 1.0
 
                     Behavior on width {
                         enabled: !Theme.reduceMotion
@@ -336,7 +339,7 @@ Item {
                 strokeWidth: root.ringStroke
                 ringColor: root.meterColor
                 trackColor: root.trackColor
-                opacity: root.isStale ? 0.8 : 1.0
+                opacity: (root.isStale || root.isInactive) ? 0.8 : 1.0
                 anchors.horizontalCenter: parent.horizontalCenter
 
                 StyledText {
@@ -348,7 +351,7 @@ Item {
                     text: root.showWindowLabel ? root.ringLabel : (root.isUnavailable ? "--" : Math.round(root.remainingPercent))
                     font.pixelSize: root.ringInnerFont
                     font.weight: Theme.fontWeightBold
-                    color: root.isUnavailable ? Theme.surfaceVariantText : Theme.surfaceText
+                    color: (root.isUnavailable || root.isInactive) ? Theme.surfaceVariantText : Theme.surfaceText
                 }
             }
 

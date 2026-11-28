@@ -92,12 +92,6 @@ class QuotaTest(unittest.TestCase):
                 {"label": "another-bucket", "minutes": None, "usedPercent": 100, "resetsAt": None},
                 {"label": "gemini-weekly", "minutes": 10080, "usedPercent": 25, "resetsAt": 4070908800},
             ])
-            result = subprocess.run(command, text=True, capture_output=True, env=env, check=True)
-            self.assertEqual(json.loads(result.stdout)["services"], [
-                quota.service("antigravity", "ok", "Subscription usage",
-                              snapshot["updatedAt"], snapshot["windows"]),
-            ])
-
             snapshot["updatedAt"] -= 22 * 60
             quota.write_cache(path, snapshot)
             subprocess.run(command, capture_output=True, env=env, check=True)

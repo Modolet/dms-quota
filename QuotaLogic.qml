@@ -472,7 +472,7 @@ QtObject {
             return null;
         const id = typeof raw.id === "string" && raw.id.length > 0 ? raw.id : "unknown";
         const name = typeof raw.name === "string" && raw.name.length > 0 ? raw.name : serviceDisplayName(id, "en");
-        const status = (raw.status === "ok" || raw.status === "stale" || raw.status === "unavailable")
+        const status = (raw.status === "ok" || raw.status === "stale" || raw.status === "inactive" || raw.status === "unavailable")
             ? raw.status
             : "unavailable";
         const message = typeof raw.message === "string" ? raw.message : "";
@@ -854,6 +854,7 @@ QtObject {
                 serviceName: serviceDisplayName(sid, locale),
                 detected: liveSvc !== null,
                 status: liveSvc ? liveSvc.status : "unavailable",
+                hasWindows: liveSvc ? Boolean(liveSvc.hasWindows) : false,
                 modelGroups: modelGroups
             });
         }
@@ -917,13 +918,17 @@ QtObject {
             return 0;
         if (svc.status === "stale" && svc.hasWindows)
             return 1;
-        if (svc.hasWindows)
+        if (svc.status === "inactive" && svc.hasWindows)
             return 2;
-        if (svc.status === "ok")
+        if (svc.hasWindows)
             return 3;
-        if (svc.status === "stale")
+        if (svc.status === "ok")
             return 4;
-        return 5;
+        if (svc.status === "stale")
+            return 5;
+        if (svc.status === "inactive")
+            return 6;
+        return 7;
     }
 
     function pickDefaultService(services) {
@@ -1076,11 +1081,15 @@ QtObject {
                     if (!placeholder)
                         continue;
                     selectedServiceSet[placeholder.serviceId] = true;
+                    const parentSvc = svcById[placeholder.serviceId] || null;
+                    const missingStatus = (parentSvc && parentSvc.status === "inactive")
+                        ? "inactive"
+                        : "unavailable";
                     entries.push({
                         id: id,
                         serviceId: placeholder.serviceId,
-                        serviceName: serviceDisplayName(placeholder.serviceId, "en"),
-                        serviceStatus: "unavailable",
+                        serviceName: parentSvc ? parentSvc.name : serviceDisplayName(placeholder.serviceId, "en"),
+                        serviceStatus: missingStatus,
                         windowData: placeholder,
                         missing: true,
                         _selOrder: i
@@ -1098,6 +1107,8 @@ QtObject {
                 if (last && last.serviceId === e.serviceId) {
                     last.entries.push(e);
                     if (last.status === "unavailable" && e.serviceStatus !== "unavailable")
+                        last.status = e.serviceStatus;
+                    else if (last.status === "inactive" && (e.serviceStatus === "ok" || e.serviceStatus === "stale"))
                         last.status = e.serviceStatus;
                     else if (last.status === "ok" && e.serviceStatus === "stale")
                         last.status = "stale";
@@ -1288,6 +1299,18 @@ QtObject {
         ]);
     }
 
+    function formatServiceUpdatedSummary(status, hasWindows, updatedAtSec, nowSec, locale) {
+        if (status === "inactive") {
+            if (!hasWindows)
+                return "";
+            const ts = positiveEpoch(updatedAtSec);
+            if (!ts)
+                return "";
+            return formatUpdatedSummary(ts, nowSec, locale);
+        }
+        return formatUpdatedSummary(updatedAtSec, nowSec, locale);
+    }
+
     function formatCheckedSummary(checkedAtSec, nowSec, locale) {
         const ts = positiveEpoch(checkedAtSec);
         if (!ts)
@@ -1298,11 +1321,16 @@ QtObject {
         ]);
     }
 
-    function statusLabel(status, locale) {
+    function statusLabel(status, locale, hasWindows) {
         if (status === "ok")
             return Catalog.translate("OK", locale);
         if (status === "stale")
             return Catalog.translate("Stale", locale);
+        if (status === "inactive") {
+            return hasWindows
+                ? Catalog.translate("Last recorded", locale)
+                : Catalog.translate("Not running", locale);
+        }
         return Catalog.translate("Unavailable", locale);
     }
 }
