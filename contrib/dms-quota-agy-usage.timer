@@ -1,0 +1,10 @@
+[Unit]
+Description=Collect a personal Antigravity CLI quota report hourly
+
+[Timer]
+OnActiveSec=60min
+OnUnitInactiveSec=60min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

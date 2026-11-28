@@ -1,0 +1,12 @@
+[Unit]
+Description=Collect a personal Antigravity CLI quota report
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 -B %h/.local/libexec/dms-quota/agy-usage.py
+Environment=BROWSER=/run/current-system/sw/bin/false
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS GEMINI_API_KEY GOOGLE_API_KEY
+StandardInput=null
+UMask=0077
+TimeoutStartSec=40s
+Restart=no
