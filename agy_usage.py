@@ -76,7 +76,7 @@ def run_usage():
         if version.stdout.strip() != APPROVED_VERSION:
             raise UsageError("Antigravity CLI version 1.5.13 is required.")
         result = subprocess.run(
-            [cli, "--disable-slash-commands=false", "--output-format", "json", "-p", "/usage"],
+            [cli, "--disable-slash-commands=false", "--log-file", os.devnull, "--output-format", "json", "-p", "/usage"],
             timeout=30, **options,
         )
         return result.stdout
@@ -91,13 +91,20 @@ def antigravity_running(proc):
             if process.stat().st_uid != uid:
                 continue
             executable = Path((process / "exe").readlink()).name
-            if executable not in {"agy", "antigravity"}:
+            if executable not in {"agy", "antigravity", "antigravity-ide"}:
                 continue
             # The command name in stat can contain spaces or parentheses.
             fields = (process / "stat").read_bytes().rsplit(b")", 1)[-1].split()
             if len(fields) < 5 or fields[0] in {b"T", b"t", b"Z", b"X", b"x"}:
                 continue
             argv = (process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+            if executable == "agy" and argv[1:2] == [b"acp"]:
+                # ACP servers use pipes, including those started by T3 Code.
+                if not any(arg.split(b"=", 1)[0] in {
+                    b"--help", b"-h", b"--login", b"--worker",
+                } for arg in argv[2:]):
+                    return True
+                continue
             if executable == "agy":
                 terminal = int(fields[4])
                 stdin = process / "fd/0"
@@ -111,7 +118,7 @@ def antigravity_running(proc):
             continue
         if not argv[0]:
             continue
-        if executable == "antigravity":
+        if executable in {"antigravity", "antigravity-ide"}:
             if not any(arg == b"--type" or arg.startswith(b"--type=") for arg in argv[1:]):
                 return True
         else:

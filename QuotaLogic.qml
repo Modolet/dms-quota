@@ -17,7 +17,7 @@ QtObject {
     }
 
     function normalizeAntigravityAutoRefresh(rawValue) {
-        return rawValue === true;
+        return rawValue === undefined || rawValue === null || rawValue === true;
     }
 
     function clamp(value, minVal, maxVal) {

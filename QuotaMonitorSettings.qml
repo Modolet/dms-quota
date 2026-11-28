@@ -971,11 +971,11 @@ PluginSettings {
         startIcon: "schedule"
     }
 
-    // 10. Antigravity background on-demand refresh toggle (default off)
+    // 10. Antigravity background on-demand refresh toggle
     ToggleSetting {
         settingKey: "antigravityAutoRefresh"
         label: i18n.t("Antigravity Background Refresh")
-        description: i18n.t("Checks every 90–180s and runs the official agy CLI in the background when the cache expires and an active Antigravity client is open. Consumer plans limit support for third-party CLI wrapping, so this stays off until you enable it.")
-        defaultValue: false
+        description: i18n.t("While Antigravity CLI, Hub, IDE or ACP is active, check the cache every 90–180 seconds. Refresh expired usage for the account signed into the official agy CLI.")
+        defaultValue: true
     }
 }

@@ -84,7 +84,7 @@ class UsageTests(unittest.TestCase):
             "if sys.argv[1:] == ['--version']:\n"
             f"    print({version!r})\n"
             "    sys.exit(0)\n"
-            "assert sys.argv[1:] == ['--disable-slash-commands=false', '--output-format', 'json', '-p', '/usage']\n"
+            "assert sys.argv[1:] == ['--disable-slash-commands=false', '--log-file', '/dev/null', '--output-format', 'json', '-p', '/usage']\n"
             "assert sys.stdin.read() == ''\n"
             f"if {interrupt!r}:\n"
             "    os.kill(os.getppid(), signal.SIGTERM)\n"
@@ -142,6 +142,21 @@ class UsageTests(unittest.TestCase):
         result.check_returncode()
         self.assertEqual(result.stdout, b"Antigravity quota unavailable\n")
         self.assertFalse(self.events.exists())
+
+    def test_acp_and_ide_entry_points(self):
+        self.fake_cli(self.reply())
+        self.process("/opt/agy", ["agy", "acp", "--login"])
+        self.process("/opt/agy", ["agy", "acp", "--worker"])
+        self.process("/opt/antigravity-ide", ["antigravity-ide", "--type=renderer"])
+        self.assertEqual(self.refresh()[0]["status"], "inactive")
+        self.process("/opt/antigravity-ide", ["antigravity-ide"])
+        self.assertEqual(self.refresh()[0]["status"], "ok")
+        shutil.rmtree(self.proc)
+        self.proc.mkdir()
+        self.snapshot.unlink()
+        self.process("/opt/agy", ["agy", "acp", "--gemini-dir", "/profiles/test",
+                                  "--app-data-dir", "antigravity-acp"])
+        self.assertEqual(self.refresh()[0]["status"], "ok")
 
     def test_only_interactive_cli_or_gui_main_can_trigger_refresh(self):
         self.fake_cli(self.reply())
