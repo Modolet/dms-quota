@@ -1,9 +1,10 @@
-"""End-to-end tests with a fake agy and an isolated DMS installation."""
+"""End-to-end tests with a fake agy and an isolated plugin installation."""
 
 import fcntl
 import json
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -11,31 +12,30 @@ import time
 import unittest
 
 
-CONTRIB = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent
 
 
 class UsageTests(unittest.TestCase):
     def setUp(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        config = home / "config"
         self.cache = home / "cache" / "dms-quota"
         self.cache.mkdir(mode=0o700, parents=True)
         self.snapshot = self.cache / "antigravity.json"
         self.retry = self.cache / "antigravity-retry.json"
         self.proc = home / "proc"
         self.proc.mkdir()
-        self.plugin = config / "DankMaterialShell/plugins/QuotaMonitor/quota.py"
-        self.plugin.parent.mkdir(parents=True)
-        shutil.copyfile(CONTRIB.parent / "quota.py", self.plugin)
-        self.helper = home / ".local/libexec/dms-quota/agy-usage.py"
-        self.helper.parent.mkdir(parents=True)
-        shutil.copyfile(CONTRIB / "agy-usage.py", self.helper)
+        self.plugin = home / "QuotaMonitor"
+        self.plugin.mkdir()
+        for name in ("quota.py", "agy_usage.py"):
+            shutil.copyfile(ROOT / name, self.plugin / name)
         self.cli = home / "bin" / "agy"
         self.cli.parent.mkdir()
         self.events = home / "calls"
         self.env = {
-            "HOME": str(home), "XDG_CONFIG_HOME": str(config),
+            "HOME": str(home),
             "XDG_CACHE_HOME": str(self.cache.parent), "PATH": str(self.cli.parent),
+            "DISPLAY": ":1", "WAYLAND_DISPLAY": "wayland-1", "DBUS_SESSION_BUS_ADDRESS": "test",
+            "GEMINI_API_KEY": "test", "GOOGLE_API_KEY": "test",
         }
         self.now = int(time.time())
         self.reset = self.now + 86400
@@ -72,10 +72,13 @@ class UsageTests(unittest.TestCase):
             ]}]}},
         }
 
-    def fake_cli(self, reply, *, version="1.5.13", status=0, statusline=None):
+    def fake_cli(self, reply, *, version="1.5.13", status=0, statusline=None, interrupt=False):
         self.cli.write_text(
             f"#!{sys.executable}\n"
-            "import subprocess, sys\nfrom pathlib import Path\n"
+            "import os, signal, subprocess, sys\nfrom pathlib import Path\n"
+            "assert not any(key in os.environ for key in ('DISPLAY', 'WAYLAND_DISPLAY',\n"
+            "    'DBUS_SESSION_BUS_ADDRESS', 'GEMINI_API_KEY', 'GOOGLE_API_KEY'))\n"
+            "assert Path(os.environ['BROWSER']).name == 'false'\n"
             f"with Path({str(self.events)!r}).open('a') as events:\n"
             "    print(sys.argv[1], file=events)\n"
             "if sys.argv[1:] == ['--version']:\n"
@@ -83,44 +86,43 @@ class UsageTests(unittest.TestCase):
             "    sys.exit(0)\n"
             "assert sys.argv[1:] == ['--disable-slash-commands=false', '--output-format', 'json', '-p', '/usage']\n"
             "assert sys.stdin.read() == ''\n"
+            f"if {interrupt!r}:\n"
+            "    os.kill(os.getppid(), signal.SIGTERM)\n"
+            "    sys.exit(0)\n"
             f"statusline = {statusline!r}\n"
             "if statusline is not None:\n"
-            f"    subprocess.run([sys.executable, {str(self.plugin)!r}, 'antigravity-statusline'],\n"
+            f"    subprocess.run([sys.executable, {str(self.plugin / 'quota.py')!r}, 'antigravity-statusline'],\n"
             "                   input=statusline, text=True, stdout=subprocess.DEVNULL, check=True, timeout=5)\n"
             f"print({json.dumps(reply)!r})\n"
             f"sys.exit({status})\n"
         )
         self.cli.chmod(0o700)
 
-    def invoke(self, script):
-        return subprocess.run(
-            [sys.executable, "-B", script], env=self.env, capture_output=True, timeout=10,
-        )
-
-    def invoke_helper(self, now=None):
+    def invoke(self, *args, now=None, payload=None):
         return subprocess.run(
             [sys.executable, "-B", "-c",
-             "from pathlib import Path; from runpy import run_path; import sys, time\n"
-             "time.time = lambda: int(sys.argv[3])\n"
-             "run_path(sys.argv[1])['main'](Path(sys.argv[2]))",
-             self.helper, self.proc, str(self.now if now is None else now)],
-            env=self.env, capture_output=True, timeout=10,
+             "from functools import partial\nfrom pathlib import Path\nimport sys, time, quota\n"
+             "quota.refresh_antigravity = partial(quota.refresh_antigravity, proc=Path(sys.argv.pop(1)))\n"
+             "now = int(sys.argv.pop(1))\ntime.time = lambda: now\nquota.main()",
+             self.proc, str(self.now if now is None else now), *args],
+            cwd=self.plugin, env=self.env, input=payload, capture_output=True, timeout=10,
         )
 
-    def panel(self):
-        result = self.invoke(self.plugin)
+    def services(self, result):
         result.check_returncode()
-        return json.loads(result.stdout)["services"][0]
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        self.assertEqual(result.stderr, b"")
+        return json.loads(result.stdout)["services"]
+
+    def refresh(self, now=None):
+        return self.services(self.invoke("--refresh-antigravity", now=now))
 
     def test_refresh_populates_panel_and_skips_fresh_cache(self):
         self.launch_cli()
         self.fake_cli(self.reply())
-        for _ in range(2):
-            result = self.invoke_helper()
-            result.check_returncode()
-            self.assertEqual(result.stdout, b"")
+        panel, = self.refresh()
+        self.assertEqual(self.refresh(), [panel])
         self.assertEqual(self.events.read_text().splitlines(), ["--version", "--disable-slash-commands=false"])
-        panel = self.panel()
         self.assertEqual(panel["status"], "ok")
         self.assertEqual(panel["windows"], [
             {"label": "3p-5h", "minutes": 300, "usedPercent": 100.0, "resetsAt": None},
@@ -130,6 +132,16 @@ class UsageTests(unittest.TestCase):
             "antigravity.lock", "antigravity-refresh.lock", "antigravity.json",
         })
         self.assertEqual(self.snapshot.stat().st_mode & 0o777, 0o600)
+
+    def test_plain_read_and_statusline_do_not_launch_refresh(self):
+        self.launch_cli()
+        self.fake_cli(self.reply())
+        panel, = self.services(self.invoke())
+        self.assertEqual(panel["status"], "unavailable")
+        result = self.invoke("antigravity-statusline", payload=b'{"quota": {}}')
+        result.check_returncode()
+        self.assertEqual(result.stdout, b"Antigravity quota unavailable\n")
+        self.assertFalse(self.events.exists())
 
     def test_only_interactive_cli_or_gui_main_can_trigger_refresh(self):
         self.fake_cli(self.reply())
@@ -142,19 +154,19 @@ class UsageTests(unittest.TestCase):
         for args in (["-p", "/usage"], ["-p=/usage"], ["--print", "/usage"], ["--print=/usage"]):
             self.process("/opt/antigravity-cli/bin/agy", ["agy", *args], tty=True)
         self.process("/opt/antigravity/antigravity", ["antigravity", "--type=renderer"])
-        self.invoke_helper().check_returncode()
+        self.refresh()
         self.assertFalse(self.events.exists())
         self.assertFalse(self.snapshot.exists())
         self.assertFalse(self.retry.exists())
 
         self.write_snapshot(self.now - 900, [{"label": "3p-5h", "usedPercent": 25}])
         original = self.snapshot.read_bytes()
-        self.invoke_helper().check_returncode()
+        self.refresh()
         self.assertFalse(self.events.exists())
         self.assertEqual(self.snapshot.read_bytes(), original)
 
         self.process("/opt/antigravity/antigravity", ["antigravity", "--ozone-platform-hint=auto"])
-        self.invoke_helper().check_returncode()
+        self.refresh()
         self.assertEqual(self.events.read_text().splitlines(), ["--version", "--disable-slash-commands=false"])
         self.assertEqual(json.loads(self.snapshot.read_bytes())["updatedAt"], self.now)
 
@@ -168,17 +180,17 @@ class UsageTests(unittest.TestCase):
         group = reply["command"]["data"]["groups"][0]
         group["buckets"] = group["buckets"][:1]
         self.fake_cli(reply)
-        self.invoke_helper().check_returncode()
+        self.refresh()
         self.assertFalse(self.events.exists())
 
-        self.invoke_helper(self.now + 1).check_returncode()
+        self.refresh(self.now + 1)
         report = json.loads(self.snapshot.read_bytes())
         self.assertEqual(report["updatedAt"], self.now + 1)
         self.assertEqual([window["label"] for window in report["windows"]], ["gemini-weekly"])
 
-        self.invoke_helper(self.now + 900).check_returncode()
+        self.refresh(self.now + 900)
         self.assertEqual(len(self.events.read_text().splitlines()), 2)
-        self.invoke_helper(self.now + 901).check_returncode()
+        self.refresh(self.now + 901)
         self.assertEqual(len(self.events.read_text().splitlines()), 4)
 
     def test_concurrent_refresh_is_skipped(self):
@@ -188,7 +200,7 @@ class UsageTests(unittest.TestCase):
         path.touch(mode=0o600)
         with path.open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.invoke_helper().check_returncode()
+            self.refresh()
         self.assertFalse(self.events.exists())
 
     def test_statusline_update_during_query_wins(self):
@@ -196,17 +208,19 @@ class UsageTests(unittest.TestCase):
         self.fake_cli(self.reply(), statusline=json.dumps({
             "quota": {"gemini-weekly": {"remaining_fraction": 0.5}},
         }))
-        self.invoke_helper().check_returncode()
-        self.assertEqual(self.panel()["windows"], [
+        panel, = self.refresh()
+        self.assertEqual(panel["windows"], [
             {"label": "gemini-weekly", "minutes": 10080, "usedPercent": 50.0, "resetsAt": None},
         ])
 
-    def test_failed_query_preserves_stale_cache(self):
+    def test_failed_query_preserves_stale_cache_and_other_services(self):
         self.launch_cli()
         self.write_snapshot(1, [
             {"label": "gemini-weekly", "minutes": 10080, "usedPercent": 20, "resetsAt": self.reset},
         ])
         original = self.snapshot.read_bytes()
+        self.invoke("claude-statusline", payload=b'{"rate_limits": {"five_hour": {"used_percentage": 25}}}'
+                    ).check_returncode()
         reply = self.reply()
         now = self.now
         for attempt, (invalid, status, base_delay) in enumerate((
@@ -218,29 +232,47 @@ class UsageTests(unittest.TestCase):
         ), start=1):
             with self.subTest(reply=invalid, status=status):
                 self.fake_cli(invalid, status=status)
-                self.assertNotEqual(self.invoke_helper(now).returncode, 0)
+                services = {item["id"]: item for item in self.refresh(now)}
+                self.assertEqual(services["antigravity"]["status"], "stale")
+                if attempt == 1:
+                    self.assertEqual(services["claude"]["status"], "ok")
                 retry = json.loads(self.retry.read_bytes())
                 self.assertEqual(retry["failures"], min(attempt, 4))
                 self.assertLessEqual(base_delay, retry["retryAt"] - now)
                 self.assertLessEqual(retry["retryAt"] - now, base_delay + 90)
                 now = retry["retryAt"]
-                self.invoke_helper(now - 1).check_returncode()
+                self.refresh(now - 1)
                 self.assertEqual(len(self.events.read_text().splitlines()), 2 * attempt)
                 self.assertEqual(self.snapshot.read_bytes(), original)
 
         self.fake_cli(reply)
-        self.invoke_helper(now).check_returncode()
+        self.refresh(now)
         self.assertFalse(self.retry.exists())
         self.assertEqual(json.loads(self.snapshot.read_bytes())["updatedAt"], now)
-        self.invoke_helper(now + 899).check_returncode()
+        self.refresh(now + 899)
         self.assertEqual(len(self.events.read_text().splitlines()), 12)
 
     def test_version_mismatch_stops_before_usage(self):
         self.launch_cli()
         self.fake_cli(self.reply(), version="1.5.14")
-        self.assertNotEqual(self.invoke_helper().returncode, 0)
+        self.refresh()
         self.assertEqual(self.events.read_text().splitlines(), ["--version"])
         self.assertFalse(self.snapshot.exists())
+
+    def test_retry_survives_interrupted_widget_process(self):
+        self.launch_cli()
+        self.fake_cli(self.reply(), interrupt=True)
+        result = self.invoke("--refresh-antigravity")
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM)
+        self.assertFalse(self.snapshot.exists())
+        retry_at = json.loads(self.retry.read_bytes())["retryAt"]
+
+        self.fake_cli(self.reply())
+        self.refresh(retry_at - 1)
+        self.assertEqual(len(self.events.read_text().splitlines()), 2)
+        self.refresh(retry_at)
+        self.assertTrue(self.snapshot.exists())
+        self.assertFalse(self.retry.exists())
 
 
 if __name__ == "__main__":

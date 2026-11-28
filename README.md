@@ -4,7 +4,7 @@
 
 - **插件 ID**：`quotaMonitor`
 - **环境依赖**：仅需系统自带 `python3`（纯标准库，无需额外 pip 依赖）
-- **隐私与合规**：仅通过官方机制读取额度，**不读取登录令牌/密钥文件，也不会主动发起模型请求**
+- **隐私与合规**：仅通过官方机制读取额度，**不读取登录令牌/密钥文件，也不会主动发起模型请求**（Antigravity 主动按需刷新默认关闭，由用户自行决定是否开启）
 
 ---
 
@@ -30,12 +30,13 @@ programs.dank-material-shell.plugins.quotaMonitor.src =
 
 ## 手动安装与启用
 
-1. 在项目根目录执行以下命令，安装插件、服务 Logo 和翻译资源：
+1. 在项目根目录执行以下命令，安装插件、根目录 Python 运行时模块（排除 `test_*.py` 测试文件）、服务 Logo 和翻译资源：
 
    ```sh
    PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/DankMaterialShell/plugins/QuotaMonitor"
    mkdir -p "$PLUGIN_DIR"
-   cp plugin.json *.qml QuotaTranslations.js quota.py "$PLUGIN_DIR/"
+   cp plugin.json *.qml QuotaTranslations.js "$PLUGIN_DIR/"
+   find . -maxdepth 1 -type f -name '*.py' ! -name 'test_*.py' -exec cp {} "$PLUGIN_DIR/" +
    cp -r logos translations "$PLUGIN_DIR/"
    ```
 
@@ -99,11 +100,15 @@ Claude Code 通过官方 `statusLine` 钩子在会话期间把状态 JSON（含 
 
    > 若原 `statusLine.command` 包含管道、重定向或环境变量赋值等 shell 语法，可将其包在 `sh -c '...'` 中作为参数传入。
 
-### 3. Antigravity CLI（通过官方 `statusLine` 接入）
+### 3. Antigravity CLI
 
-Antigravity CLI（`agy`）通过官方 `statusLine` 钩子在会话状态变化时把包含 `quota` 分组的 JSON 通过 `stdin` 传给外部命令。本插件提供 `python3 quota.py antigravity-statusline` 来接收并缓存其中**有剩余比例**的额度桶；插件后台**不会启动 `agy` 进程，也不会直接访问 Antigravity 服务**。
+正常使用消费者计划时，**推荐优先使用官方 `statusLine` 被动上报**：完全被动接收 CLI 会话传来的状态 JSON，插件后台不会启动 `agy` 进程，也不会主动发起任何查询。对于希望在 GUI 或未频繁刷新状态栏时自动补全缓存的用户，新版插件另行内置了**默认关闭**的按需刷新开关，无需配置 systemd 或外部命令。
 
-#### 方案 A：当前未配置 `statusLine`
+#### 方式一：官方 `statusLine` 被动接入（推荐，完全被动）
+
+Antigravity CLI（`agy`）通过官方 `statusLine` 钩子在会话状态变化时把包含 `quota` 分组的 JSON 通过 `stdin` 传给外部命令。本插件提供 `python3 quota.py antigravity-statusline` 来接收并缓存其中**有剩余比例**的额度桶；仅使用此方式时，插件后台**不会启动 `agy` 进程，也不会直接访问 Antigravity 服务**。
+
+##### 方案 A：当前未配置 `statusLine`
 
 在 `agy` 交互会话中直接运行以下官方 `/statusline` 命令，即可自动写入 `~/.gemini/antigravity-cli/settings.json` 并立即生效（`quota.py antigravity-statusline` 会输出简洁的状态栏摘要，如 `Antigravity remaining: gemini-weekly 75%`）：
 
@@ -124,7 +129,7 @@ Antigravity CLI（`agy`）通过官方 `statusLine` 钩子在会话状态变化�
 
 > 提示：在 `agy` 中运行 `/statusline off` 可暂停自定义脚本并切回内置状态栏（对应 `statusLine.enabled: false`，配置会保留），运行 `/statusline delete` 则清除配置恢复默认。
 
-#### 方案 B：保留已有 `statusLine` 命令（POSIX 包装脚本）
+##### 方案 B：保留已有 `statusLine` 命令（POSIX 包装脚本）
 
 如果你已有自定义 `statusLine`，无需丢弃原配置，只需创建一个 POSIX `sh` 包装脚本把同一份 `stdin` JSON 先传给 `quota.py`（丢弃其输出以保持原状态栏外观），再转给既有命令：
 
@@ -158,6 +163,37 @@ Antigravity CLI（`agy`）通过官方 `statusLine` 钩子在会话状态变化�
 
    > 若原 `statusLine.command` 包含管道、重定向或环境变量赋值等 shell 语法，可将其包在 `sh -c '...'` 中作为参数传入。
 
+#### 方式二：新版内置按需刷新（可选，默认关闭）
+
+新版已将 Antigravity 按需刷新直接内置于插件中——**无需配置 systemd service/timer，也无需安装外部脚本或执行额外命令**。
+
+- **开启方式**：新用户在 **DMS 插件设置**中手动打开 Antigravity 按需刷新开关即可（**默认关闭**）。
+- **前置条件**：本机已安装官方 Antigravity CLI（`agy`）且版本号为已验证的 **`1.5.13`**，已完成账号登录，并确保 `agy` 在 DMS 插件运行环境的 `PATH` 中可见。
+- **工作与节流机制**：
+  - 开启后，插件每 **90–180 秒**随机触发一次本地检查（随机延迟用于分散检查时机）。
+  - 每次检查优先验证本地缓存（`${XDG_CACHE_HOME:-$HOME/.cache}/dms-quota/antigravity.json`）：只有在**缓存缺失或已过期**（默认 **15 分钟**有效，或任一已记录额度桶到达重置时间），**且检测到当前用户存在专用、真实的活跃 Antigravity 客户端进程**（连接终端输入的交互式 `agy` 会话，或 Antigravity GUI 主进程；后台 helper、单次 `agy -p` 调用和 Electron 子进程均不会触发）时，才会调用官方 `agy -p /usage`（配合 `--disable-slash-commands=false --output-format json`）更新缓存；其余情况仅做本地检查并跳过。
+  - `/usage` 由 CLI 直接处理，不启动模型对话请求、不消耗 token，也不创建会话；查询期间若官方 `statusLine` 提交了新数据，以 `statusLine` 为准；查询失败时保留上次配额，从约 5 分钟起随机退避（连续失败最多退避约 30 分钟）。
+
+> **重要合规与风险提示（Google Antigravity FAQ 消费者计划限制）**
+>
+> 根据 [Google Antigravity FAQ](https://antigravity.google/docs/faq) 及附加服务条款，**消费者计划（Free、Google AI Plus、Google AI Pro、Google AI Ultra）不支持将官方 `agy` 或其服务封装到第三方编码代理、编排器或外部应用中**，也不允许提取、复用个人 OAuth 凭据或自动化切换账号；在第三方软件或外部封装下借助消费者计划访问 Antigravity 违反服务条款，**可能导致账号被限流、停用或封禁**。若需要在第三方工具或外部集成中调用 Gemini 模型，官方建议使用 **Gemini Enterprise** 或 **Google AI Studio API Key（`GEMINI_API_KEY`）**。
+>
+> **请勿将本插件的低频节流视为“安全或免封号保证”**：本插件即便采用默认关闭、90–180 秒随机检查、15 分钟缓存、仅真实客户端活动触发及失败退避，也**绝不承诺、亦无法保证低频调用不会被平台风控或封号**。若对消费者计划条款有任何顾虑，请保持此开关关闭，仅使用上方的**官方 `statusLine` 完全被动模式**。
+
+#### 从旧版 `contrib/` systemd timer 迁移停用
+
+新版不再使用 `contrib/` 下的 systemd timer。如果你此前安装过旧版 `dms-quota-agy-usage.timer`，请先在终端执行一次停用命令：
+
+```sh
+systemctl --user disable --now dms-quota-agy-usage.timer
+```
+
+若此前还手动复制过旧版 unit 与辅助脚本，可一并清理：
+
+```sh
+systemctl --user disable --now dms-quota-agy-usage.timer && rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/dms-quota-agy-usage.timer" "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/dms-quota-agy-usage.service" "$HOME/.local/libexec/dms-quota/agy-usage.py" && systemctl --user daemon-reload
+```
+
 ---
 
 ## 行为与限制说明
@@ -166,7 +202,9 @@ Antigravity CLI（`agy`）通过官方 `statusLine` 钩子在会话状态变化�
 - **更新机制**：
   - 状态栏组件默认每 **60 秒**自动刷新一次，可在设置中调整为 30–300 秒，也可在展开面板中手动点击刷新。
   - **Codex**：由 `quota.py` 按需向本地 `codex app-server` 查询；正常结果缓存 60 秒，失败或不可用时退避 180 秒。
-  - **Claude Code / Antigravity**：均依赖各自 CLI 会话期间触发 `statusLine` 被动更新缓存（插件后台**不启动 `agy` 进程，也不直接访问 Antigravity 服务**）；Claude 按额度数值或重置时间最近一次变化计时，Antigravity 按 CLI 最近一次回报有效额度计时（最多每分钟写一次相同数据）。15 分钟内视为最新（`ok`），15–60 分钟标记为陈旧（`stale`），超过 60 分钟时，Antigravity 仍显示有明确重置时间的窗口上次报告的值，并标为待更新，直到窗口重置。其余旧数据停止展示。
+  - **Claude Code**：依赖会话期间触发 `statusLine` 被动更新缓存（插件后台**不启动 `claude` 进程，也不直接访问 Claude 服务**），按额度数值或重置时间最近一次变化计时。
+  - **Antigravity**：默认依赖官方 `statusLine` 被动更新缓存（**不启动 `agy` 进程**），按 CLI 最近一次回报有效额度计时（最多每分钟写一次相同数据）。仅当用户在 DMS 插件设置中主动开启内置按需刷新开关时，插件才会在 90–180 秒随机检查中确认缓存已满 15 分钟或桶已重置且存在真实活跃客户端后，调用 `agy -p /usage` 补全缓存。
+  - **陈旧与过期策略**：Claude Code 与 Antigravity 缓存 15 分钟内视为最新（`ok`），15–60 分钟标记为陈旧（`stale`），超过 60 分钟时，Antigravity 仍显示有明确重置时间的窗口上次报告的值，并标为待更新，直到窗口重置。其余旧数据停止展示。
 - **剩余与重置**：
   - 状态栏与展开面板将上游已用比例统一换算为**剩余额度百分比**（`100% - 已用%`），分别标注 `5h` 与周（`7d` / Weekly）窗口，并显示各自的重置时间与最近更新时间。
   - **Antigravity 桶映射**：`quota.py` 仅读取 `quota` 分组中带有比例（`remaining_fraction` 为 `0`–`1` 数值且未设置 `disabled`）的桶，自动跳过仅有固定数值（如 `remaining_amount`）或已禁用的项；目前已在本机确认并映射 **`gemini-5h`**、**`3p-5h`**（5 小时窗口 / `300` 分钟）与 **`gemini-weekly`**、**`3p-weekly`**（周窗口 / `10080` 分钟 / `7d`），其余有比例的桶在状态栏命令输出与缓存记录中保留实际桶标签。
@@ -193,5 +231,5 @@ Antigravity CLI（`agy`）通过官方 `statusLine` 钩子在会话状态变化�
 
 - [DankMaterialShell 插件文档](https://duxlabs.dev/docs/dankmaterialshell/plugins) / [插件概览](https://duxlabs.dev/docs/1.6/dankmaterialshell/plugins-overview)
 - [Claude Code Status Line 文档](https://code.claude.com/docs/en/statusline)
-- [Antigravity CLI Status Line 文档](https://antigravity.google/docs/cli/statusline) / [`/statusline` 命令文档](https://antigravity.google/docs/cli/commands/statusline)
+- [Antigravity CLI Status Line 文档](https://antigravity.google/docs/cli/statusline) / [`/statusline` 命令文档](https://antigravity.google/docs/cli/commands/statusline) / [Headless 模式文档](https://antigravity.google/docs/cli/headless/) / [Antigravity FAQ](https://antigravity.google/docs/faq)
 - [OpenAI Codex App Server 文档](https://developers.openai.com/codex/app-server/)（[GitHub: openai/codex](https://github.com/openai/codex)）

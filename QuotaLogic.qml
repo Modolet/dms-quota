@@ -4,6 +4,22 @@ import "QuotaTranslations.js" as Catalog
 QtObject {
     id: root
 
+    readonly property int antigravityMinIntervalMs: 90000
+    readonly property int antigravityMaxIntervalMs: 180000
+
+    function nextAntigravityRefreshDelayMs(randomValue) {
+        const minMs = antigravityMinIntervalMs;
+        const maxMs = antigravityMaxIntervalMs;
+        const r = (typeof randomValue === "number" && Number.isFinite(randomValue))
+            ? clamp(randomValue, 0, 1)
+            : Math.random();
+        return Math.round(minMs + r * (maxMs - minMs));
+    }
+
+    function normalizeAntigravityAutoRefresh(rawValue) {
+        return rawValue === true;
+    }
+
     function clamp(value, minVal, maxVal) {
         const n = Number(value);
         if (!Number.isFinite(n))

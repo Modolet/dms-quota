@@ -59,6 +59,7 @@ PluginSettings {
         const dir = pluginService?.availablePlugins?.[pluginId]?.pluginDirectory ?? "";
         return dir ? (dir + "/quota.py") : "quota.py";
     }
+    readonly property var quotaCommand: ["python3", root.scriptPath]
 
     function serviceAccentColor(serviceId) {
         if (serviceId === "codex")
@@ -145,7 +146,7 @@ PluginSettings {
         root.scanErrorRaw = "";
 
         const proc = scanProcessComponent.createObject(root, {
-            command: ["python3", root.scriptPath]
+            command: root.quotaCommand.slice()
         });
         if (!proc) {
             root.isScanning = false;
@@ -926,5 +927,13 @@ PluginSettings {
         maximum: 300
         unit: i18n.t("s")
         startIcon: "schedule"
+    }
+
+    // 10. Antigravity background on-demand refresh toggle (default off)
+    ToggleSetting {
+        settingKey: "antigravityAutoRefresh"
+        label: i18n.t("Antigravity Background Refresh")
+        description: i18n.t("Checks every 90–180s and runs the official agy CLI in the background when the cache expires and an active Antigravity client is open. Consumer plans limit support for third-party CLI wrapping, so this stays off until you enable it.")
+        defaultValue: false
     }
 }

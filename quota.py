@@ -6,8 +6,10 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import random
 import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -19,6 +21,8 @@ CODEX_TTL = 60
 CODEX_BACKOFF = 180
 STATUSLINE_TTL = 15 * 60
 STATUSLINE_MAX_AGE = 60 * 60
+ANTIGRAVITY_RETRY_DELAYS = (300, 600, 1200, 1710)
+ANTIGRAVITY_RETRY_JITTER = 90
 CLAUDE_WINDOWS = {"five_hour": 300, "seven_day": 10080}
 ANTIGRAVITY_WINDOWS = {
     "gemini-5h": 300,
@@ -245,11 +249,7 @@ def antigravity_windows(payload):
     return windows
 
 
-def cached_statusline(service_id, path, now):
-    cached = read_cache(path)
-    updated = positive_int(cached.get("updatedAt"))
-    age = now - updated if updated is not None else -1
-    items = cached.get("windows")
+def statusline_windows(service_id, items):
     windows = []
     if isinstance(items, list):
         for value in items:
@@ -263,8 +263,15 @@ def cached_statusline(service_id, path, now):
                 parsed = None
             if parsed is not None:
                 windows.append(parsed)
+    return windows
+
+
+def cached_statusline(service_id, path, now):
+    cached = read_cache(path)
+    updated = positive_int(cached.get("updatedAt"))
+    age = now - updated if updated is not None else -1
     name = SERVICE_NAMES[service_id]
-    windows = active_windows(windows, now)
+    windows = active_windows(statusline_windows(service_id, cached.get("windows")), now)
     if age >= STATUSLINE_MAX_AGE:
         windows = [w for w in windows if service_id == "antigravity" and w["resetsAt"] is not None]
     if age >= 0 and windows:
@@ -275,6 +282,67 @@ def cached_statusline(service_id, path, now):
         source = "Claude Code" if service_id == "claude" else name
         return service(service_id, "unavailable", f"Waiting for subscription usage from {source}.")
     return None
+
+
+def cache_generation(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def refresh_antigravity(directory, proc=Path("/proc")):
+    import agy_usage
+
+    path = directory / "antigravity.json"
+    retry_path = directory / "antigravity-retry.json"
+    flags = os.O_CREAT | os.O_RDWR
+    with os.fdopen(open_private(directory / "antigravity-refresh.lock", flags), "rb") as refresh_lock:
+        try:
+            fcntl.flock(refresh_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        with os.fdopen(open_private(directory / "antigravity.lock", flags), "rb") as statusline_lock:
+            fcntl.flock(statusline_lock, fcntl.LOCK_SH)
+            now = int(time.time())
+            cached = read_cache(path)
+            updated = positive_int(cached.get("updatedAt"))
+            windows = statusline_windows("antigravity", cached.get("windows"))
+            if (
+                updated and 0 <= now - updated < STATUSLINE_TTL
+                and windows and windows == active_windows(windows, now)
+            ):
+                return
+            before = cache_generation(path)
+            fcntl.flock(statusline_lock, fcntl.LOCK_UN)
+
+            retry = read_cache(retry_path)
+            retry_at = positive_int(retry.get("retryAt")) or 0
+            if 0 < retry_at - now <= ANTIGRAVITY_RETRY_DELAYS[-1] + ANTIGRAVITY_RETRY_JITTER:
+                return
+            if not agy_usage.antigravity_running(proc):
+                return
+
+            previous = positive_int(retry.get("failures")) or 0
+            failures = min(previous + 1, len(ANTIGRAVITY_RETRY_DELAYS))
+            delay = ANTIGRAVITY_RETRY_DELAYS[failures - 1] + random.randint(0, ANTIGRAVITY_RETRY_JITTER)
+            # Preserve the retry interval if the widget closes while the CLI runs.
+            write_cache(retry_path, {"failures": failures, "retryAt": int(time.time()) + delay})
+            try:
+                payload = agy_usage.statusline_payload(agy_usage.run_usage(), MAX_PAYLOAD)
+                now = int(time.time())
+                windows = active_windows(antigravity_windows(payload), now)
+                if not windows:
+                    raise ValueError
+                fcntl.flock(statusline_lock, fcntl.LOCK_EX)
+                # A statusline report arriving during the query takes precedence.
+                if cache_generation(path) == before:
+                    write_cache(path, {"updatedAt": now, "windows": windows})
+            except (OSError, subprocess.SubprocessError, ValueError, RecursionError, agy_usage.UsageError):
+                write_cache(retry_path, {"failures": failures, "retryAt": int(time.time()) + delay})
+            else:
+                retry_path.unlink(missing_ok=True)
 
 
 def statusline(directory, service_id):
@@ -311,9 +379,16 @@ def statusline(directory, service_id):
     return f"{name} remaining: {usage}{stale}"
 
 
+def terminate(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", nargs="?", choices=[f"{key}-statusline" for key in STATUSLINE_SERVICES])
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("mode", nargs="?", choices=[f"{key}-statusline" for key in STATUSLINE_SERVICES])
+    modes.add_argument("--refresh-antigravity", action="store_true",
+                       help="refresh stale Antigravity usage while the application is active")
     args = parser.parse_args()
     if args.mode:
         service_id = args.mode.removesuffix("-statusline")
@@ -326,6 +401,13 @@ def main():
     executable = shutil.which("codex")
     try:
         directory = cache_directory()
+        if args.refresh_antigravity:
+            # Let subprocess.run terminate its child and clean up the working directory.
+            signal.signal(signal.SIGTERM, terminate)
+            try:
+                refresh_antigravity(directory)
+            except (OSError, ImportError):
+                pass
         now = int(time.time())
         if executable:
             codex = cached_codex(directory, executable, now)

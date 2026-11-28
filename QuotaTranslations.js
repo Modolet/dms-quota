@@ -131,6 +131,9 @@ var ZH_CN = {
     "How often to poll quota.py automatically. Right-click the bar widget or use the popout button to refresh immediately.": "自动轮询 quota.py 的时间间隔。右键状态栏组件或点击弹窗刷新按钮可立即刷新。",
     "s": "秒",
 
+    "Antigravity Background Refresh": "Antigravity 后台按需刷新",
+    "Checks every 90–180s and runs the official agy CLI in the background when the cache expires and an active Antigravity client is open. Consumer plans limit support for third-party CLI wrapping, so this stays off until you enable it.": "每 90–180 秒检查一次；仅在缓存过期且有活动的 Antigravity 客户端时，于后台调用官方 agy CLI 按需刷新。消费者计划对第三方应用封装 CLI 存在支持限制，因此默认关闭，按需开启。",
+
     // Backend & frontend error/status messages
     "Sign in to Codex to see subscription usage.": "请登录 Codex 以查看订阅额度。",
     "API key sessions have no subscription quota.": "API Key 会话没有订阅额度。",

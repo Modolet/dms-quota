@@ -45,17 +45,23 @@ PluginComponent {
         const n = Number(pluginData?.refreshInterval);
         return (Number.isFinite(n) && n >= 15 && n <= 3600) ? Math.round(n) : 60;
     }
+    readonly property bool antigravityAutoRefresh: logic.normalizeAntigravityAutoRefresh(pluginData?.antigravityAutoRefresh)
 
     // Data & runtime state
     property var services: []
     property bool hasLoaded: false
     property bool isRefreshing: false
+    property bool isRefreshingAntigravity: false
     property string loadError: ""
     property double lastCheckedAt: 0
     property double nowSec: Math.floor(Date.now() / 1000)
 
     property var _activeProcess: null
+    property var _antigravityProcess: null
+    property double _lastAntigravityCheckAt: 0
     property bool _transientRetryScheduled: false
+    property bool _componentReady: false
+    property bool _destroyed: false
 
     // Unified bar groups:
     // - Custom mode: ALL checked windows in exact order (no truncation, no silent fallback when empty/missing)
@@ -100,6 +106,7 @@ PluginComponent {
         const dir = pluginService?.availablePlugins?.[pluginId]?.pluginDirectory ?? "";
         return dir ? (dir + "/quota.py") : "quota.py";
     }
+    readonly property var quotaCommand: ["python3", root.scriptPath]
 
     function serviceAccentColor(serviceId) {
         if (serviceId === "codex")
@@ -158,8 +165,22 @@ PluginComponent {
             pluginService.savePluginState(pluginId, "discoveredWindows", merged);
     }
 
+    function _applyQuotaServices(servicesList) {
+        const merged = logic.mergeTransientUpdating(root.services, servicesList);
+        root.services = merged.services;
+        root.loadError = "";
+        root.lastCheckedAt = root.nowSec;
+        root._persistDiscoveredWindows(merged.services);
+        if (merged.needsRetry && !root._transientRetryScheduled) {
+            root._transientRetryScheduled = true;
+            transientRetryTimer.restart();
+        } else if (!merged.needsRetry) {
+            root._transientRetryScheduled = false;
+        }
+    }
+
     function refresh() {
-        if (root.isRefreshing || root._activeProcess !== null)
+        if (root._destroyed || root.isRefreshing || root._activeProcess !== null)
             return;
 
         root.isRefreshing = true;
@@ -167,7 +188,7 @@ PluginComponent {
         transientRetryTimer.stop();
 
         const proc = fetchProcessComponent.createObject(root, {
-            command: ["python3", root.scriptPath]
+            command: root.quotaCommand.slice()
         });
         if (!proc) {
             root.isRefreshing = false;
@@ -206,17 +227,7 @@ PluginComponent {
             if (!result.ok) {
                 root.loadError = result.error;
             } else {
-                const merged = logic.mergeTransientUpdating(root.services, result.services);
-                root.services = merged.services;
-                root.loadError = "";
-                root.lastCheckedAt = root.nowSec;
-                root._persistDiscoveredWindows(merged.services);
-                if (merged.needsRetry && !root._transientRetryScheduled) {
-                    root._transientRetryScheduled = true;
-                    transientRetryTimer.restart();
-                } else if (!merged.needsRetry) {
-                    root._transientRetryScheduled = false;
-                }
+                root._applyQuotaServices(result.services);
             }
         }
 
@@ -225,17 +236,119 @@ PluginComponent {
         } catch (_) {}
     }
 
+    function _stopAntigravityRefresh() {
+        antigravityRefreshTimer.stop();
+        antigravityTimeoutTimer.stop();
+        root.isRefreshingAntigravity = false;
+        if (root._antigravityProcess) {
+            const proc = root._antigravityProcess;
+            root._antigravityProcess = null;
+            proc._settled = true;
+            try {
+                proc.running = false;
+                proc.destroy();
+            } catch (_) {}
+        }
+    }
+
+    function _scheduleNextAntigravityRefresh(overrideDelayMs) {
+        if (root._destroyed || !root._componentReady || !root.antigravityAutoRefresh || !root.surfaceLive) {
+            antigravityRefreshTimer.stop();
+            return;
+        }
+        const delayMs = (typeof overrideDelayMs === "number" && Number.isFinite(overrideDelayMs) && overrideDelayMs > 0)
+            ? Math.round(overrideDelayMs)
+            : logic.nextAntigravityRefreshDelayMs();
+        antigravityRefreshTimer.interval = delayMs;
+        antigravityRefreshTimer.restart();
+    }
+
+    function _syncAntigravityRefresh() {
+        if (root._destroyed || !root._componentReady)
+            return;
+        if (!root.antigravityAutoRefresh || !root.surfaceLive) {
+            root._stopAntigravityRefresh();
+            return;
+        }
+        if (root.isRefreshingAntigravity || root._antigravityProcess !== null || antigravityRefreshTimer.running)
+            return;
+
+        const nowMs = Date.now();
+        if (root._lastAntigravityCheckAt <= 0 || (nowMs - root._lastAntigravityCheckAt) >= logic.antigravityMinIntervalMs) {
+            root.triggerAntigravityRefresh();
+        } else {
+            const elapsed = Math.max(0, nowMs - root._lastAntigravityCheckAt);
+            const remaining = Math.max(1000, logic.nextAntigravityRefreshDelayMs() - elapsed);
+            root._scheduleNextAntigravityRefresh(remaining);
+        }
+    }
+
+    function triggerAntigravityRefresh() {
+        if (root._destroyed || !root._componentReady || !root.antigravityAutoRefresh || !root.surfaceLive)
+            return;
+        if (root.isRefreshingAntigravity || root._antigravityProcess !== null)
+            return;
+
+        antigravityRefreshTimer.stop();
+        root.isRefreshingAntigravity = true;
+        root._lastAntigravityCheckAt = Date.now();
+
+        const proc = antigravityProcessComponent.createObject(root, {
+            command: root.quotaCommand.concat(["--refresh-antigravity"])
+        });
+        if (!proc) {
+            root.isRefreshingAntigravity = false;
+            root._scheduleNextAntigravityRefresh();
+            return;
+        }
+
+        root._antigravityProcess = proc;
+        antigravityTimeoutTimer.restart();
+        proc.running = true;
+    }
+
+    function _finishAntigravityProcess(proc, exitCode, stdoutText, stderrText, timedOut) {
+        if (proc._settled)
+            return;
+        proc._settled = true;
+
+        antigravityTimeoutTimer.stop();
+        if (root._antigravityProcess === proc)
+            root._antigravityProcess = null;
+        root.isRefreshingAntigravity = false;
+        root._lastAntigravityCheckAt = Date.now();
+
+        if (!root._destroyed && !timedOut && exitCode === 0 && stdoutText && stdoutText.trim().length > 0) {
+            const result = logic.parsePayload(stdoutText);
+            if (result.ok) {
+                root.hasLoaded = true;
+                root.nowSec = Math.floor(Date.now() / 1000);
+                root._applyQuotaServices(result.services);
+            }
+        }
+
+        try {
+            proc.destroy();
+        } catch (_) {}
+
+        root._scheduleNextAntigravityRefresh();
+    }
+
     pillRightClickAction: () => root.refresh()
 
     Component.onCompleted: {
+        root._componentReady = true;
         Qt.callLater(root.refresh);
+        Qt.callLater(root._syncAntigravityRefresh);
     }
 
     Component.onDestruction: {
+        root._destroyed = true;
         refreshTimer.stop();
         fetchTimeoutTimer.stop();
         transientRetryTimer.stop();
         clockTimer.stop();
+        root._stopAntigravityRefresh();
         if (root._activeProcess) {
             const proc = root._activeProcess;
             root._activeProcess = null;
@@ -247,11 +360,27 @@ PluginComponent {
         }
     }
 
+    onAntigravityAutoRefreshChanged: {
+        if (!root._componentReady || root._destroyed)
+            return;
+        if (root.antigravityAutoRefresh) {
+            root._lastAntigravityCheckAt = 0;
+            root._syncAntigravityRefresh();
+        } else {
+            root._stopAntigravityRefresh();
+        }
+    }
+
     onSurfaceLiveChanged: {
+        if (!root._componentReady || root._destroyed)
+            return;
         if (root.surfaceLive) {
             const age = Math.floor(Date.now() / 1000) - root.lastCheckedAt;
             if (!root.hasLoaded || age >= root.refreshIntervalSec)
                 root.refresh();
+            root._syncAntigravityRefresh();
+        } else {
+            root._stopAntigravityRefresh();
         }
     }
 
@@ -305,6 +434,28 @@ PluginComponent {
         onTriggered: root.nowSec = Math.floor(Date.now() / 1000)
     }
 
+    Timer {
+        id: antigravityRefreshTimer
+        interval: logic.antigravityMinIntervalMs
+        repeat: false
+        onTriggered: root.triggerAntigravityRefresh()
+    }
+
+    Timer {
+        id: antigravityTimeoutTimer
+        interval: 45000
+        repeat: false
+        onTriggered: {
+            if (root._antigravityProcess) {
+                const proc = root._antigravityProcess;
+                try {
+                    proc.running = false;
+                } catch (_) {}
+                root._finishAntigravityProcess(proc, 124, "", "", true);
+            }
+        }
+    }
+
     Component {
         id: fetchProcessComponent
 
@@ -324,6 +475,51 @@ PluginComponent {
                 if (_settled || !_exitSeen || !_outSeen || !_errSeen)
                     return;
                 root._finishProcess(proc, _exitCode, _outText, _errText, false);
+            }
+
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    proc._outText = text || "";
+                    proc._outSeen = true;
+                    proc._maybeFinish();
+                }
+            }
+
+            stderr: StdioCollector {
+                onStreamFinished: {
+                    proc._errText = text || "";
+                    proc._errSeen = true;
+                    proc._maybeFinish();
+                }
+            }
+
+            onExited: exitCode => {
+                proc._exitCode = exitCode;
+                proc._exitSeen = true;
+                proc._maybeFinish();
+            }
+        }
+    }
+
+    Component {
+        id: antigravityProcessComponent
+
+        Process {
+            id: proc
+            running: false
+
+            property bool _settled: false
+            property bool _exitSeen: false
+            property bool _outSeen: false
+            property bool _errSeen: false
+            property int _exitCode: -1
+            property string _outText: ""
+            property string _errText: ""
+
+            function _maybeFinish() {
+                if (_settled || !_exitSeen || !_outSeen || !_errSeen)
+                    return;
+                root._finishAntigravityProcess(proc, _exitCode, _outText, _errText, false);
             }
 
             stdout: StdioCollector {

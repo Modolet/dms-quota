@@ -9,6 +9,7 @@
       inherit (nixpkgs) lib;
       manifest = lib.importJSON ./plugin.json;
       pluginFiles = [
+        "agy_usage.py"
         "plugin.json"
         "QuotaI18n.qml"
         "QuotaIndicator.qml"
@@ -30,6 +31,7 @@
           map (file: ./. + "/${file}") pluginFiles
           ++ [
             ./quota.py
+            ./test_agy_usage.py
             ./test_quota.py
           ]
         );
@@ -50,7 +52,7 @@
             doCheck = true;
             checkPhase = ''
               runHook preCheck
-              ${python} -B -m unittest -v test_quota
+              ${python} -B -m unittest -v test_quota test_agy_usage
               runHook postCheck
             '';
 
@@ -64,8 +66,8 @@
 
               for file in QuotaMonitorSettings.qml QuotaMonitorWidget.qml; do
                 substituteInPlace "$out/$file" \
-                  --replace-fail 'command: ["python3", root.scriptPath]' \
-                  'command: ["${python}", root.scriptPath]'
+                  --replace-fail '["python3", root.scriptPath' \
+                  '["${python}", root.scriptPath'
               done
 
               {
