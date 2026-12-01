@@ -3,10 +3,12 @@
 import argparse
 from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import random
+import re
 import selectors
 import shutil
 import signal
@@ -87,6 +89,44 @@ def read_cache(path):
             return obj(json.loads(handle.read(MAX_PAYLOAD)))
     except (OSError, ValueError, RecursionError):
         return {}
+
+
+def local_metadata(path):
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_PAYLOAD + 1)
+        return obj(json.loads(raw)) if len(raw) <= MAX_PAYLOAD else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def antigravity_accounts():
+    accounts = {}
+
+    def record(email, source):
+        if not isinstance(email, str):
+            return
+        email = email.strip()
+        if len(email) > 254 or not re.fullmatch(r"[^@\s<>]+@[^@\s<>]+", email):
+            return
+        account = accounts.setdefault(email.casefold(), {"email": email, "sources": []})
+        if source not in account["sources"]:
+            account["sources"].append(source)
+
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    hub = local_metadata(config / "Antigravity" / "app_storage.json")
+    record(hub.get("agy.onboarding.lastLoginUsername"), "Antigravity Hub")
+
+    userdata = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata"
+    instances = obj(local_metadata(userdata / "settings.json").get("providerInstances"))
+    for key, instance in {"antigravity": {"driver": "antigravity"}, **instances}.items():
+        if obj(instance).get("driver") != "antigravity" or instance.get("enabled") is False:
+            continue
+        profile = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
+        path = userdata / "providers" / "antigravity" / profile / "antigravity-acp" / "antigravity-oauth-token"
+        # Only the identity field is returned. Never forward or cache credential data.
+        record(read_cache(path).get("id_token_email"), "T3 Code")
+    return list(accounts.values())
 
 
 def write_cache(path, value):
@@ -444,6 +484,14 @@ def main(*, proc=Path("/proc")):
                     services.append(service(service_id, "inactive", ""))
                 else:
                     services.append(service(service_id, "unavailable", "Quota cache unavailable."))
+    accounts = antigravity_accounts()
+    if accounts:
+        snapshot = next((item for item in services if item["id"] == "antigravity"), None)
+        if snapshot is None:
+            running = has_antigravity_client(proc)
+            snapshot = service("antigravity", "unavailable" if running else "inactive", "")
+            services.append(snapshot)
+        snapshot["accounts"] = accounts
     print(json.dumps({"services": services}, separators=(",", ":"), allow_nan=False))
 
 

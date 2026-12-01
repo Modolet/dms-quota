@@ -290,7 +290,7 @@ PluginComponent {
     }
 
     function triggerAntigravityRefresh() {
-        if (root._destroyed || !root._componentReady || !root.antigravityAutoRefresh || !root.surfaceLive)
+        if (root._destroyed || !root._componentReady || !root.antigravityAutoRefresh || (!root.surfaceLive && !root.interactionActive))
             return;
         if (root.isRefreshingAntigravity || root._antigravityProcess !== null)
             return;
@@ -385,17 +385,20 @@ PluginComponent {
             if (!root.hasLoaded || age >= root.refreshIntervalSec)
                 root.refresh();
             root._syncAntigravityRefresh();
-        } else {
+        } else if (!root.interactionActive) {
             root._stopAntigravityRefresh();
         }
     }
 
     onInteractionActiveChanged: {
+        if (!root._componentReady || root._destroyed)
+            return;
         if (root.interactionActive) {
             root.nowSec = Math.floor(Date.now() / 1000);
-            const age = root.nowSec - root.lastCheckedAt;
-            if (!root.hasLoaded || age >= Math.min(30, root.refreshIntervalSec))
-                root.refresh();
+            root.refresh();
+            root.triggerAntigravityRefresh();
+        } else if (!root.surfaceLive) {
+            root._stopAntigravityRefresh();
         }
     }
 
@@ -1162,6 +1165,70 @@ PluginComponent {
                                     wrapMode: Text.WordWrap
                                 }
 
+                                // Antigravity quota windows always reflect the active agy CLI account
+                                Item {
+                                    visible: serviceCard.modelData.id === "antigravity" && serviceCard.modelData.hasWindows
+                                    width: parent.width
+                                    height: Math.max(cliQuotaHeaderRow.implicitHeight, cliQuotaScopePill.implicitHeight)
+
+                                    Row {
+                                        id: cliQuotaHeaderRow
+                                        anchors.left: parent.left
+                                        anchors.right: cliQuotaScopePill.left
+                                        anchors.rightMargin: Theme.spacingS
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        spacing: Theme.spacingXS
+
+                                        DIcon {
+                                            name: "terminal"
+                                            size: Theme.fontSizeSmall + 1
+                                            color: Theme.surfaceVariantText
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+
+                                        StyledText {
+                                            text: i18n.t("CLI Quota")
+                                            font.pixelSize: Theme.fontSizeXSmall
+                                            font.weight: Theme.fontWeightBold
+                                            color: Theme.surfaceVariantText
+                                            elide: Text.ElideRight
+                                            maximumLineCount: 1
+                                            width: Math.max(0, cliQuotaHeaderRow.width - (Theme.fontSizeSmall + 1) - Theme.spacingXS)
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        id: cliQuotaScopePill
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        radius: Theme.cornerRadiusXS
+                                        color: Theme.chipSurface
+                                        implicitWidth: cliQuotaScopeText.implicitWidth + 10
+                                        implicitHeight: cliQuotaScopeText.implicitHeight + 4
+
+                                        StyledText {
+                                            id: cliQuotaScopeText
+                                            anchors.centerIn: parent
+                                            text: i18n.t("Current agy CLI")
+                                            font.pixelSize: Theme.fontSizeXSmall
+                                            font.weight: Theme.fontWeightMedium
+                                            color: Theme.surfaceVariantText
+                                        }
+                                    }
+                                }
+
+                                StyledText {
+                                    visible: serviceCard.modelData.id === "antigravity"
+                                        && !serviceCard.modelData.hasWindows
+                                        && serviceCard.modelData.hasAccounts
+                                    width: parent.width
+                                    text: i18n.t("Quota windows reflect the active agy CLI account.")
+                                    font.pixelSize: Theme.fontSizeXSmall
+                                    color: Theme.surfaceVariantText
+                                    wrapMode: Text.WordWrap
+                                }
+
                                 // All quota windows for this service
                                 Repeater {
                                     model: serviceCard.modelData.windows
@@ -1375,6 +1442,125 @@ PluginComponent {
                                                     font.pixelSize: Theme.fontSizeXSmall
                                                     font.family: Theme.monoFontFamily
                                                     color: Theme.surfaceVariantText
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Deduplicated detected accounts & sources (optional, e.g. Antigravity Hub / T3 Code)
+                                Column {
+                                    visible: Boolean(serviceCard.modelData.hasAccounts)
+                                    width: parent.width
+                                    spacing: Theme.spacingXS + 2
+
+                                    Row {
+                                        width: parent.width
+                                        spacing: Theme.spacingXS
+
+                                        DIcon {
+                                            name: "person"
+                                            size: Theme.fontSizeSmall + 1
+                                            color: Theme.surfaceVariantText
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+
+                                        StyledText {
+                                            text: i18n.t("Detected accounts (%1)", [logic.toArray(serviceCard.modelData.accounts).length])
+                                            font.pixelSize: Theme.fontSizeXSmall
+                                            font.weight: Theme.fontWeightBold
+                                            color: Theme.surfaceVariantText
+                                            elide: Text.ElideRight
+                                            maximumLineCount: 1
+                                            width: Math.max(0, parent.width - (Theme.fontSizeSmall + 1) - Theme.spacingXS)
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: parent.width
+                                        implicitHeight: accountsListCol.implicitHeight + Theme.spacingS * 2
+                                        radius: Theme.cornerRadiusM
+                                        color: Theme.chipSurface
+
+                                        Column {
+                                            id: accountsListCol
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.top: parent.top
+                                            anchors.margins: Theme.spacingS
+                                            spacing: Theme.spacingS
+
+                                            Repeater {
+                                                model: logic.toArray(serviceCard.modelData.accounts)
+
+                                                Column {
+                                                    id: accountEntryCol
+                                                    required property var modelData
+                                                    required property int index
+
+                                                    readonly property var entrySources: logic.toArray(accountEntryCol.modelData ? accountEntryCol.modelData.sources : [])
+
+                                                    width: parent.width
+                                                    spacing: Theme.spacingXS
+
+                                                    Rectangle {
+                                                        visible: accountEntryCol.index > 0
+                                                        width: parent.width
+                                                        height: 1
+                                                        color: Theme.outlineVariant
+                                                        opacity: 0.6
+                                                    }
+
+                                                    StyledText {
+                                                        width: parent.width
+                                                        text: accountEntryCol.modelData ? accountEntryCol.modelData.email : ""
+                                                        font.pixelSize: Theme.fontSizeSmall
+                                                        font.family: Theme.monoFontFamily
+                                                        font.weight: Theme.fontWeightMedium
+                                                        color: Theme.surfaceText
+                                                        elide: Text.ElideMiddle
+                                                        maximumLineCount: 1
+                                                    }
+
+                                                    Flow {
+                                                        visible: accountEntryCol.entrySources.length > 0
+                                                        width: parent.width
+                                                        spacing: Theme.spacingXS
+
+                                                        Repeater {
+                                                            model: accountEntryCol.entrySources
+
+                                                            Rectangle {
+                                                                id: sourceChip
+                                                                required property string modelData
+
+                                                                readonly property bool isHub: logic.isHubAccountSource(modelData)
+                                                                readonly property real maxChipTextWidth: Math.max(0, accountsListCol.width - 12)
+
+                                                                radius: Theme.cornerRadiusXS
+                                                                color: isHub
+                                                                    ? Theme.withAlpha(serviceCard.svcAccent, 0.16)
+                                                                    : Theme.cardSurface
+                                                                border.width: isHub ? 0 : Theme.outlineWidth
+                                                                border.color: Theme.outlineVariant
+                                                                implicitWidth: Math.min(accountsListCol.width, sourceChipText.implicitWidth + 12)
+                                                                implicitHeight: sourceChipText.implicitHeight + 4
+
+                                                                StyledText {
+                                                                    id: sourceChipText
+                                                                    anchors.centerIn: parent
+                                                                    width: Math.min(implicitWidth, sourceChip.maxChipTextWidth)
+                                                                    text: logic.accountSourceLabel(sourceChip.modelData, i18n.effectiveLocale)
+                                                                    font.pixelSize: Theme.fontSizeXSmall
+                                                                    font.weight: Theme.fontWeightMedium
+                                                                    color: sourceChip.isHub ? serviceCard.svcAccent : Theme.surfaceVariantText
+                                                                    elide: Text.ElideRight
+                                                                    maximumLineCount: 1
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }

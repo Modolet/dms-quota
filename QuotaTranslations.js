@@ -77,6 +77,13 @@ var ZH_CN = {
     "3P 5-hour": "第三方 5 小时",
     "3P Weekly": "第三方每周",
 
+    // Antigravity CLI scope & detected accounts
+    "CLI Quota": "CLI 额度",
+    "Current agy CLI": "当前 agy CLI",
+    "Quota windows reflect the active agy CLI account.": "额度窗口仅反映当前 agy CLI 登录账号。",
+    "Detected accounts (%1)": "已识别账号（%1）",
+    "Antigravity Hub (recent sign-in)": "Antigravity Hub（最近登录）",
+
     // Settings labels & descriptions
     "Language": "显示语言",
     "Follow DMS / system language by default, or manually switch between Simplified Chinese and English.": "默认跟随 DMS / 系统语言，也可手动切换简体中文或英文。",

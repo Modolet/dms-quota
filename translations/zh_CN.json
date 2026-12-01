@@ -191,6 +191,21 @@
   "3P Weekly": {
     "3P Weekly": "第三方每周"
   },
+  "CLI Quota": {
+    "CLI Quota": "CLI 额度"
+  },
+  "Current agy CLI": {
+    "Current agy CLI": "当前 agy CLI"
+  },
+  "Quota windows reflect the active agy CLI account.": {
+    "Quota windows reflect the active agy CLI account.": "额度窗口仅反映当前 agy CLI 登录账号。"
+  },
+  "Detected accounts (%1)": {
+    "Detected accounts (%1)": "已识别账号（%1）"
+  },
+  "Antigravity Hub (recent sign-in)": {
+    "Antigravity Hub (recent sign-in)": "Antigravity Hub（最近登录）"
+  },
   "Language": {
     "Language": "显示语言"
   },

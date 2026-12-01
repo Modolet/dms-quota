@@ -198,7 +198,8 @@ systemctl --user disable --now dms-quota-agy-usage.timer && rm -f "${XDG_CONFIG_
 
 ## 行为与限制说明
 
-- **自动识别范围**：目前支持 **Codex**、**Claude Code** 与 **Antigravity**。当 `PATH` 中存在 `codex` 时自动检测 Codex；当 `PATH` 中存在 `claude` 或本地已有 `${XDG_CACHE_HOME:-$HOME/.cache}/dms-quota/claude.json` 缓存时显示 Claude Code；当 `PATH` 中存在 `agy` 或本地已有 `${XDG_CACHE_HOME:-$HOME/.cache}/dms-quota/antigravity.json` 缓存时显示 Antigravity。未安装的工具会自动省略。
+- **自动识别范围**：目前支持 **Codex**、**Claude Code** 与 **Antigravity**。当 `PATH` 中存在 `codex` 时自动检测 Codex；当 `PATH` 中存在 `claude` 或本地已有 `${XDG_CACHE_HOME:-$HOME/.cache}/dms-quota/claude.json` 缓存时显示 Claude Code；当 `PATH` 中存在 `agy`、本地已有 `${XDG_CACHE_HOME:-$HOME/.cache}/dms-quota/antigravity.json` 缓存或检测到账号记录时显示 Antigravity。未安装的工具会自动省略。
+- **Gemini 多账号识别**：展开 Antigravity 卡片可查看 Hub 最近登录的邮箱及本机 T3 Code 已启用的 Antigravity 实例所记录的邮箱。相同邮箱忽略大小写合并，保留两个来源。插件从 Hub 的最近登录记录和 T3 本地登录文件的 `id_token_email` 字段读取邮箱，仅在展开面板显示，不写入额度缓存。关闭客户端后也可查看上次记录。额度窗口沿用 CLI 上报或查询的快照，尚不提供各 T3 账号的独立额度。
 - **更新机制**：
   - 状态栏组件默认每 **60 秒**自动刷新一次，可在设置中调整为 30–300 秒，也可在展开面板中手动点击刷新。
   - **Codex**：由 `quota.py` 按需向本地 `codex app-server` 查询；正常结果缓存 60 秒，失败或不可用时退避 180 秒。

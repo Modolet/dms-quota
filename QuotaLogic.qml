@@ -467,6 +467,76 @@ QtObject {
         };
     }
 
+    function isHubAccountSource(source) {
+        if (typeof source !== "string")
+            return false;
+        return source.trim().toLowerCase() === "antigravity hub";
+    }
+
+    function accountSourceLabel(source, locale) {
+        if (typeof source !== "string")
+            return "";
+        const cleaned = source.trim();
+        if (!cleaned)
+            return "";
+        if (isHubAccountSource(cleaned))
+            return Catalog.translate("Antigravity Hub (recent sign-in)", locale);
+        return cleaned;
+    }
+
+    function normalizeAccounts(rawAccounts) {
+        const list = toArray(rawAccounts);
+        const byEmail = {};
+        const order = [];
+
+        for (let i = 0; i < list.length; i++) {
+            const item = list[i];
+            if (!item || typeof item !== "object" || typeof item.email !== "string")
+                continue;
+            const email = item.email.trim();
+            if (!email)
+                continue;
+            const emailKey = email.toLowerCase();
+            if (!byEmail[emailKey]) {
+                byEmail[emailKey] = {
+                    email: email,
+                    sources: [],
+                    _sourceSeen: {},
+                    hasHubSource: false
+                };
+                order.push(emailKey);
+            }
+
+            const entry = byEmail[emailKey];
+            const rawSources = toArray(item.sources);
+            for (let s = 0; s < rawSources.length; s++) {
+                if (typeof rawSources[s] !== "string")
+                    continue;
+                const src = rawSources[s].trim();
+                if (!src)
+                    continue;
+                const srcKey = src.toLowerCase();
+                if (!entry._sourceSeen[srcKey]) {
+                    entry._sourceSeen[srcKey] = true;
+                    entry.sources.push(src);
+                    if (isHubAccountSource(src))
+                        entry.hasHubSource = true;
+                }
+            }
+        }
+
+        const accounts = [];
+        for (let k = 0; k < order.length; k++) {
+            const rec = byEmail[order[k]];
+            accounts.push({
+                email: rec.email,
+                sources: rec.sources,
+                hasHubSource: rec.hasHubSource
+            });
+        }
+        return accounts;
+    }
+
     function normalizeService(raw) {
         if (!raw || typeof raw !== "object")
             return null;
@@ -507,6 +577,8 @@ QtObject {
                 minRemaining = windows[j].remainingPercent;
         }
 
+        const accounts = normalizeAccounts(raw.accounts);
+
         return {
             id: id,
             name: name,
@@ -516,6 +588,8 @@ QtObject {
             updatedAt: updatedAt,
             windows: windows,
             hasWindows: windows.length > 0,
+            accounts: accounts,
+            hasAccounts: accounts.length > 0,
             minRemainingPercent: minRemaining,
             synthetic: false
         };
@@ -987,6 +1061,8 @@ QtObject {
                 updatedAt: null,
                 windows: [],
                 hasWindows: false,
+                accounts: [],
+                hasAccounts: false,
                 minRemainingPercent: null,
                 synthetic: true
             }];

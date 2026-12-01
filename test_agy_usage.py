@@ -1,6 +1,7 @@
 """End-to-end tests with a fake agy and an isolated plugin installation."""
 
 import fcntl
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -91,7 +92,8 @@ class UsageTests(unittest.TestCase):
             "    sys.exit(0)\n"
             f"statusline = {statusline!r}\n"
             "if statusline is not None:\n"
-            f"    subprocess.run([sys.executable, {str(self.plugin / 'quota.py')!r}, 'antigravity-statusline'],\n"
+            f"    hook = 'import time, quota; time.time = lambda: {self.now}; quota.main()'\n"
+            f"    subprocess.run([sys.executable, '-c', hook, 'antigravity-statusline'], cwd={str(self.plugin)!r},\n"
             "                   input=statusline, text=True, stdout=subprocess.DEVNULL, check=True, timeout=5)\n"
             f"print({json.dumps(reply)!r})\n"
             f"sys.exit({status})\n"
@@ -142,6 +144,36 @@ class UsageTests(unittest.TestCase):
         result.check_returncode()
         self.assertEqual(result.stdout, b"Antigravity quota unavailable\n")
         self.assertFalse(self.events.exists())
+
+    def test_accounts_without_cli_and_after_removing_t3_instance(self):
+        home = Path(self.env["HOME"])
+        config = home / "config"
+        self.env["XDG_CONFIG_HOME"] = str(config)
+        hub = config / "Antigravity" / "app_storage.json"
+        hub.parent.mkdir(parents=True)
+        hub.write_text(json.dumps({"agy.onboarding.lastLoginUsername": "One@example.com"}))
+        self.env["T3CODE_HOME"] = str(home / "custom-t3")
+        userdata = home / "custom-t3" / "userdata"
+        instances = {}
+        for key, email in [("first", "one@example.com"), ("second", "two@example.com"),
+                           ("disabled", "old@example.com")]:
+            instances[key] = {"driver": "antigravity", "enabled": key != "disabled"}
+            profile = hashlib.sha256(key.encode()).hexdigest()
+            path = userdata / "providers" / "antigravity" / profile / "antigravity-acp"
+            path.mkdir(parents=True)
+            identity = path / "antigravity-oauth-token"
+            identity.write_text(json.dumps({"id_token_email": email, "token": "secret"}))
+            identity.chmod(0o600)
+        settings = userdata / "settings.json"
+        settings.write_text(json.dumps({"providerInstances": instances}))
+        panel, = self.services(self.invoke())
+        merged = {"email": "One@example.com", "sources": ["Antigravity Hub", "T3 Code"]}
+        self.assertEqual(panel["accounts"], [merged, {"email": "two@example.com", "sources": ["T3 Code"]}])
+        self.assertEqual(panel["status"], "inactive")
+        self.assertEqual(panel["windows"], [])
+        del instances["second"]
+        settings.write_text(json.dumps({"providerInstances": instances}))
+        self.assertEqual(self.services(self.invoke())[0]["accounts"], [merged])
 
     def test_acp_and_ide_entry_points(self):
         self.fake_cli(self.reply())
