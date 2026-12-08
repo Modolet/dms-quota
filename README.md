@@ -168,11 +168,15 @@ Antigravity CLI（`agy`）通过官方 `statusLine` 钩子在会话状态变化�
 新版已将 Antigravity 按需刷新直接内置于插件中——**无需配置 systemd service/timer，也无需安装外部脚本或执行额外命令**。
 
 - **设置**：Antigravity 按需刷新默认开启，可在 **DMS 插件设置**中关闭。已保存的开关值继续生效。
-- **前置条件**：本机已安装官方 Antigravity CLI（`agy`）且版本号为已验证的 **`1.5.13`**，已完成账号登录，并确保 `agy` 在 DMS 插件运行环境的 `PATH` 中可见。
+- **前置条件**：本机已安装官方 Antigravity CLI（`agy`）且版本为 **`1.5.22+`**（调用官方 `agy usage --json`，同时兼容旧版 `1.5.13`），已完成账号登录，并确保 `agy` 在 DMS 插件运行环境的 `PATH`（或 `~/.gemini/bin/agy`）中可见。
+- **适用范围**：支持以下全部模式，各账号独立缓存、独立节流与退避：
+  - **T3 Code 多账号**：针对已在 T3 Code 中启用且已由 T3 Code 生成 `usage-home` 的 Antigravity 实例，直接使用对应 `usage-home` 并行调用 `agy usage --json`（插件仅核对非敏感邮箱字段，不读取或复制任何 OAuth 凭据）。
+  - **独立 `agy` CLI 账号**：自动识别 `~/.gemini/antigravity-cli` 已登录邮箱并使用默认环境调用 `agy usage --json`；带邮箱的官方 `statusLine` 报告仍可随时更新对应账号缓存。
+  - **无账号记录时的旧版单快照**：保持兼容，刷新 `antigravity.json`。
 - **工作与节流机制**：
-  - 开启后，插件每 **90–180 秒**随机触发一次本地检查（随机延迟用于分散检查时机）。
-  - 每次检查优先验证本地缓存（`${XDG_CACHE_HOME:-$HOME/.cache}/dms-quota/antigravity.json`）：只有在**缓存缺失或已过期**（默认 **15 分钟**有效，或任一已记录额度桶到达重置时间），**且检测到当前用户存在专用、真实的活跃 Antigravity 客户端进程**（连接终端输入的交互式 `agy` 会话、Hub 或 IDE 主进程，以及 T3 等工具启动的 `agy acp` 服务；后台 helper、单次 `agy -p` 调用和 Electron 子进程均不会触发）时，才会调用官方 `agy -p /usage`（配合 `--disable-slash-commands=false --output-format json`）更新本机 CLI 当前登录账号的缓存；其余情况仅做本地检查并跳过。
-  - `/usage` 由 CLI 直接处理，不启动模型对话请求、不消耗 token，也不创建会话；查询期间若官方 `statusLine` 提交了新数据，以 `statusLine` 为准；查询失败时保留上次配额，从约 5 分钟起随机退避（连续失败最多退避约 30 分钟）。
+  - 开启后，插件每 **90–180 秒**随机触发一次本地检查（随机延迟用于分散检查时机），打开展开面板或手动刷新时也会按需触发检查。
+  - 每次检查优先验证各账号对应的本地缓存（`${XDG_CACHE_HOME:-$HOME/.cache}/dms-quota/antigravity-*.json` 或 `antigravity.json`）：只有在**缓存缺失或已过期**（默认 **15 分钟**有效，或任一已记录额度桶到达重置时间），**且检测到当前用户存在对应活跃客户端进程**（交互式 `agy` 会话、Hub 或 IDE 主进程、`agy acp` 服务，以及对 T3 Code 账号生效的 `t3code` / `t3` 主进程；后台 helper、单次 `agy -p` 调用和 Electron 子进程均不会触发）时，才会调用官方 `agy usage --json`（旧版 `1.5.13` 回退为 `agy -p /usage`）更新对应账号缓存；其余情况仅做本地检查并跳过。
+  - `agy usage --json` 由 CLI 直接查询额度，不启动模型对话请求、不消耗 token，也不创建会话；查询期间若官方 `statusLine` 提交了新数据，以 `statusLine` 为准；查询失败时保留上次配额，按账号各自从约 5 分钟起随机退避（连续失败最多退避约 30 分钟）。
 
 > **重要合规与风险提示（Google Antigravity FAQ 消费者计划限制）**
 >
@@ -199,13 +203,13 @@ systemctl --user disable --now dms-quota-agy-usage.timer && rm -f "${XDG_CONFIG_
 ## 行为与限制说明
 
 - **自动识别范围**：目前支持 **Codex**、**Claude Code** 与 **Antigravity**。当 `PATH` 中存在 `codex` 时自动检测 Codex；当 `PATH` 中存在 `claude` 或本地已有 `${XDG_CACHE_HOME:-$HOME/.cache}/dms-quota/claude.json` 缓存时显示 Claude Code；当 `PATH` 中存在 `agy`、本地已有 `${XDG_CACHE_HOME:-$HOME/.cache}/dms-quota/antigravity.json` 缓存或检测到账号记录时显示 Antigravity。未安装的工具会自动省略。
-- **Gemini 多账号识别**：展开 Antigravity 卡片可查看 Hub 最近登录的邮箱及本机 T3 Code 已启用的 Antigravity 实例所记录的邮箱。相同邮箱忽略大小写合并，保留两个来源。插件从 Hub 的最近登录记录和 T3 本地登录文件的 `id_token_email` 字段读取邮箱，仅在展开面板显示，不写入额度缓存。关闭客户端后也可查看上次记录。额度窗口沿用 CLI 上报或查询的快照，尚不提供各 T3 账号的独立额度。
+- **Gemini 多账号**：插件按邮箱合并 Antigravity Hub 最近登录记录、独立 `agy` CLI 登录账号和 T3 Code 已启用的 Antigravity 实例（保留实例自定义名称）。设置页为每个识别到的邮箱列出独立窗口，可同时勾选多个账号的 Gemini 5 小时、每周或第三方模型额度。缺少该账号的额度数据时，对应窗口显示“暂无数据”。
 - **更新机制**：
   - 状态栏组件默认每 **60 秒**自动刷新一次，可在设置中调整为 30–300 秒，也可在展开面板中手动点击刷新。
   - **Codex**：由 `quota.py` 按需向本地 `codex app-server` 查询；正常结果缓存 60 秒，失败或不可用时退避 180 秒。
   - **Claude Code**：依赖会话期间触发 `statusLine` 被动更新缓存（插件后台**不启动 `claude` 进程，也不直接访问 Claude 服务**），按额度数值或重置时间最近一次变化计时。
-  - **Antigravity**：默认依赖官方 `statusLine` 被动更新缓存（**不启动 `agy` 进程**），按 CLI 最近一次回报有效额度计时（最多每分钟写一次相同数据）。仅当用户在 DMS 插件设置中主动开启内置按需刷新开关时，插件才会在 90–180 秒随机检查中确认缓存已满 15 分钟或桶已重置且存在真实活跃客户端后，调用 `agy -p /usage` 补全缓存。
-  - **Antigravity 未运行**：没有交互式 `agy` 会话或 Antigravity GUI 主进程时，面板将已列出的 Antigravity 标为未运行，有缓存时仍显示符合过期规则的额度窗口和更新时间。
+  - **Antigravity**：支持官方 `statusLine` 被动更新缓存与内置按需刷新；开启按需刷新时，插件会在 90–180 秒随机检查（及手动刷新/展开面板）中确认对应账号缓存已满 15 分钟或桶已重置且客户端活跃后，调用官方 `agy usage --json`（旧版 `1.5.13` 回退 `-p /usage`）补全对应账号缓存。关闭按需刷新后，后台不会启动 `agy` 进程。
+  - **Antigravity 未运行**：对应客户端（交互式 `agy`、Hub/IDE、`agy acp` 或对应 T3 Code 实例的 `t3code` 进程）未运行时，面板将对应 Antigravity 标为未运行，有缓存时仍显示符合过期规则的额度窗口和更新时间。
   - **陈旧与过期策略**：Claude Code 与 Antigravity 缓存 15 分钟内视为最新（`ok`），15–60 分钟标记为陈旧（`stale`），超过 60 分钟时，Antigravity 仍显示有明确重置时间的窗口上次报告的值，并标为待更新，直到窗口重置。其余旧数据停止展示。
 - **剩余与重置**：
   - 状态栏与展开面板将上游已用比例统一换算为**剩余额度百分比**（`100% - 已用%`），分别标注 `5h` 与周（`7d` / Weekly）窗口，并显示各自的重置时间与最近更新时间。

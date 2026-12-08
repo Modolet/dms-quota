@@ -63,10 +63,10 @@ class QuotaTest(unittest.TestCase):
 
     def test_antigravity_statusline_publishes_only_percentage_buckets(self):
         with tempfile.TemporaryDirectory() as directory:
-            env = {"XDG_CACHE_HOME": directory, "PATH": ""}
+            env = {"HOME": directory, "XDG_CACHE_HOME": directory, "PATH": ""}
             command = [sys.executable, str(Path(quota.__file__))]
             payload = {
-                "email": "discard",
+                "email": "default@example.com",
                 "quota": {
                     "gemini-weekly": {
                         "remaining_fraction": 0.75,
@@ -94,7 +94,11 @@ class QuotaTest(unittest.TestCase):
             ])
             snapshot["updatedAt"] -= 22 * 60
             quota.write_cache(path, snapshot)
-            subprocess.run(command, capture_output=True, env=env, check=True)
+            result = subprocess.run(command, capture_output=True, env=env, check=True)
+            panel, = json.loads(result.stdout)["services"]
+            self.assertEqual(panel["id"], "antigravity")
+            self.assertEqual(panel["name"], "Antigravity")
+            self.assertEqual(panel["windows"], snapshot["windows"])
             self.assertEqual(json.loads(path.read_text()), snapshot)
             subprocess.run([*command, "antigravity-statusline"], input=json.dumps(payload),
                            text=True, capture_output=True, env=env, check=True)

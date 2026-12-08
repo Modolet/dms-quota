@@ -73,10 +73,10 @@ class UsageTests(unittest.TestCase):
             ]}]}},
         }
 
-    def fake_cli(self, reply, *, version="1.5.13", status=0, statusline=None, interrupt=False):
+    def fake_cli(self, reply, *, version="1.5.13", status=0, statusline=None, interrupt=False, replies_by_home=None):
         self.cli.write_text(
             f"#!{sys.executable}\n"
-            "import os, signal, subprocess, sys\nfrom pathlib import Path\n"
+            "import json, os, signal, subprocess, sys\nfrom pathlib import Path\n"
             "assert not any(key in os.environ for key in ('DISPLAY', 'WAYLAND_DISPLAY',\n"
             "    'DBUS_SESSION_BUS_ADDRESS', 'GEMINI_API_KEY', 'GOOGLE_API_KEY'))\n"
             "assert Path(os.environ['BROWSER']).name == 'false'\n"
@@ -85,7 +85,10 @@ class UsageTests(unittest.TestCase):
             "if sys.argv[1:] == ['--version']:\n"
             f"    print({version!r})\n"
             "    sys.exit(0)\n"
-            "assert sys.argv[1:] == ['--disable-slash-commands=false', '--log-file', '/dev/null', '--output-format', 'json', '-p', '/usage']\n"
+            "if sys.argv[1:4] == ['--log-file', '/dev/null', 'usage']:\n"
+            "    assert sys.argv[1:] == ['--log-file', '/dev/null', 'usage', '--json']\n"
+            "else:\n"
+            "    assert sys.argv[1:] == ['--disable-slash-commands=false', '--log-file', '/dev/null', '--output-format', 'json', '-p', '/usage']\n"
             "assert sys.stdin.read() == ''\n"
             f"if {interrupt!r}:\n"
             "    os.kill(os.getppid(), signal.SIGTERM)\n"
@@ -95,6 +98,14 @@ class UsageTests(unittest.TestCase):
             f"    hook = 'import time, quota; time.time = lambda: {self.now}; quota.main()'\n"
             f"    subprocess.run([sys.executable, '-c', hook, 'antigravity-statusline'], cwd={str(self.plugin)!r},\n"
             "                   input=statusline, text=True, stdout=subprocess.DEVNULL, check=True, timeout=5)\n"
+            f"by_home = {replies_by_home!r}\n"
+            "if by_home is not None:\n"
+            "    selected = by_home[os.environ['HOME']]\n"
+            "    if isinstance(selected, int):\n"
+            "        sys.exit(selected)\n"
+            "    assert 'XDG_CONFIG_HOME' not in os.environ and 'XDG_CACHE_HOME' not in os.environ\n"
+            "    print(json.dumps(selected))\n"
+            "    sys.exit(0)\n"
             f"print({json.dumps(reply)!r})\n"
             f"sys.exit({status})\n"
         )
@@ -145,7 +156,7 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"Antigravity quota unavailable\n")
         self.assertFalse(self.events.exists())
 
-    def test_accounts_without_cli_and_after_removing_t3_instance(self):
+    def test_accounts_have_independent_windows_as_instances_change(self):
         home = Path(self.env["HOME"])
         config = home / "config"
         self.env["XDG_CONFIG_HOME"] = str(config)
@@ -155,25 +166,73 @@ class UsageTests(unittest.TestCase):
         self.env["T3CODE_HOME"] = str(home / "custom-t3")
         userdata = home / "custom-t3" / "userdata"
         instances = {}
-        for key, email in [("first", "one@example.com"), ("second", "two@example.com"),
-                           ("disabled", "old@example.com")]:
-            instances[key] = {"driver": "antigravity", "enabled": key != "disabled"}
+        def add_instance(key, email, *, enabled=True):
+            instances[key] = {"driver": "antigravity", "enabled": enabled}
             profile = hashlib.sha256(key.encode()).hexdigest()
             path = userdata / "providers" / "antigravity" / profile / "antigravity-acp"
             path.mkdir(parents=True)
             identity = path / "antigravity-oauth-token"
             identity.write_text(json.dumps({"id_token_email": email, "token": "secret"}))
             identity.chmod(0o600)
+
+        add_instance("first", "one@example.com")
+        add_instance("second", "two@example.com")
+        add_instance("third", "three@example.com")
+        add_instance("disabled", "old@example.com", enabled=False)
         settings = userdata / "settings.json"
         settings.write_text(json.dumps({"providerInstances": instances}))
-        panel, = self.services(self.invoke())
-        merged = {"email": "One@example.com", "sources": ["Antigravity Hub", "T3 Code"]}
-        self.assertEqual(panel["accounts"], [merged, {"email": "two@example.com", "sources": ["T3 Code"]}])
-        self.assertEqual(panel["status"], "inactive")
-        self.assertEqual(panel["windows"], [])
+        self.write_snapshot(self.now, [{"label": "gemini-weekly", "usedPercent": 99}])
+        panels = self.services(self.invoke())
+        self.assertEqual([panel["name"] for panel in panels], [
+            "One@example.com", "two@example.com", "three@example.com",
+        ])
+        for panel in panels:
+            self.assertEqual(panel["id"], "antigravity-" + hashlib.sha256(
+                panel["name"].casefold().encode(),
+            ).hexdigest())
+            self.assertEqual(panel["status"], "inactive")
+            self.assertEqual(panel["windows"], [])
+
+        def report(email, quota, *, now=None):
+            return self.invoke("antigravity-statusline", now=now, payload=json.dumps({
+                "email": email, "quota": quota,
+            }).encode())
+
+        self.launch_cli()
+        self.fake_cli(self.reply())
+        report("ONE@example.com", {"gemini-weekly": {"remaining_fraction": 0.75}}).check_returncode()
+        report("two@example.com", {"gemini-weekly": {"remaining_fraction": 0.5}}).check_returncode()
+        failed = report("three@example.com", {"gemini-weekly": {"remaining_fraction": 2}})
+        self.assertEqual(failed.stdout, b"Antigravity quota unavailable\n")
+        first, second, third = self.refresh()
+        self.assertEqual(first["windows"][0]["usedPercent"], 25)
+        self.assertEqual(second["windows"][0]["usedPercent"], 50)
+        self.assertEqual((third["status"], third["windows"]), ("unavailable", []))
+        self.assertFalse(self.events.exists())
+        self.assertEqual(json.loads(self.snapshot.read_bytes())["windows"][0]["usedPercent"], 99)
+        for panel in (first, second):
+            path = self.cache / f'{panel["id"]}.json'
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(set(json.loads(path.read_bytes())), {"windows", "updatedAt"})
+
+        later = self.now + 120
+        report("two@example.com", {}, now=later).check_returncode()
+        report("three@example.com", {"3p-5h": {"remaining_fraction": 0.25}}, now=later).check_returncode()
+        first, second, third = self.refresh(later)
+        self.assertEqual(first["updatedAt"], self.now)
+        self.assertEqual(second["updatedAt"], self.now)
+        self.assertEqual(third["updatedAt"], later)
+        self.assertEqual(third["windows"][0]["usedPercent"], 75)
+
         del instances["second"]
+        add_instance("fourth", "four@example.com")
         settings.write_text(json.dumps({"providerInstances": instances}))
-        self.assertEqual(self.services(self.invoke())[0]["accounts"], [merged])
+        panels = self.refresh(later)
+        self.assertEqual([panel["name"] for panel in panels], [
+            "One@example.com", "three@example.com", "four@example.com",
+        ])
+        self.assertEqual(panels[:2], [first, third])
+        self.assertEqual(panels[2]["windows"], [])
 
     def test_acp_and_ide_entry_points(self):
         self.fake_cli(self.reply())
@@ -337,6 +396,144 @@ class UsageTests(unittest.TestCase):
         self.refresh()
         self.assertEqual(self.events.read_text().splitlines(), ["--version"])
         self.assertFalse(self.snapshot.exists())
+
+    def test_modern_usage_subcommand_and_window_duration_inference(self):
+        self.launch_cli()
+        reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.reset))
+        modern_reply = {
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{"name": "New", "buckets": [
+                {"id": "custom-short", "window": "5h", "remaining_fraction": 0.75, "reset_time": reset},
+                {"id": "custom-week", "window": "weekly", "remaining_fraction": 0.5, "reset_time": reset},
+            ]}]}},
+        }
+        self.fake_cli(modern_reply, version="1.5.26")
+        panel, = self.refresh()
+        self.assertEqual(self.events.read_text().splitlines(), ["--version", "--log-file"])
+        self.assertEqual(panel["status"], "ok")
+        self.assertEqual(panel["windows"], [
+            {"label": "custom-short", "minutes": 300, "usedPercent": 25.0, "resetsAt": self.reset},
+            {"label": "custom-week", "minutes": 10080, "usedPercent": 50.0, "resetsAt": self.reset},
+        ])
+        # Cached minutes persist across plain reads.
+        plain_panel, = self.services(self.invoke())
+        self.assertEqual(plain_panel["windows"], panel["windows"])
+
+    def test_t3code_multi_account_usage_homes_refresh_independently(self):
+        home = Path(self.env["HOME"])
+        config = home / "config"
+        self.env["XDG_CONFIG_HOME"] = str(config)
+        hub = config / "Antigravity" / "app_storage.json"
+        hub.parent.mkdir(parents=True)
+        hub.write_text(json.dumps({"agy.onboarding.lastLoginUsername": "hubonly@example.com"}))
+
+        self.env["T3CODE_HOME"] = str(home / "t3")
+        userdata = home / "t3" / "userdata"
+        instances = {}
+
+        def add_t3(key, email, display_name, *, usage_email=None):
+            instances[key] = {"driver": "antigravity", "enabled": True, "displayName": display_name}
+            profile = hashlib.sha256(key.encode()).hexdigest()
+            profile_dir = userdata / "providers" / "antigravity" / profile
+            acp_dir = profile_dir / "antigravity-acp"
+            acp_dir.mkdir(parents=True)
+            acp_token = acp_dir / "antigravity-oauth-token"
+            acp_token.write_text(json.dumps({"id_token_email": email, "token": "secret"}))
+            acp_token.chmod(0o600)
+            usage_home = profile_dir / "usage-home"
+            if usage_email is not None:
+                tok_dir = usage_home / ".gemini" / "antigravity-cli"
+                tok_dir.mkdir(parents=True)
+                tok = tok_dir / "antigravity-oauth-token"
+                tok.write_text(json.dumps({"id_token_email": usage_email, "token": "secret"}))
+                tok.chmod(0o600)
+            return usage_home
+
+        jp_home = add_t3("antigravity", "jp@example.com", "Antigravity_JP", usage_email="jp@example.com")
+        us_home = add_t3("antigravity_secondary", "us@example.com", "Antigravity_US", usage_email="us@example.com")
+        bad_home = add_t3("antigravity_mismatch", "mismatch@example.com", "Antigravity", usage_email="other@example.com")
+        fail_home = add_t3("antigravity_fail", "fail@example.com", "Antigravity_Fail", usage_email="fail@example.com")
+        (userdata / "settings.json").write_text(json.dumps({"providerInstances": instances}))
+
+        reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.reset))
+
+        def usage_reply(weekly_remaining):
+            return {
+                "conversation_id": "", "status": "SUCCESS", "num_turns": 0,
+                "usage": {"total_tokens": 0},
+                "command": {"name": "usage", "data": {"groups": [{"buckets": [
+                    {"id": "gemini-weekly", "window": "weekly",
+                     "remaining_fraction": weekly_remaining, "reset_time": reset},
+                ]}]}},
+            }
+
+        self.fake_cli(
+            self.reply(),
+            version="1.5.26",
+            replies_by_home={
+                str(jp_home): usage_reply(0.75),
+                str(us_home): usage_reply(0.25),
+                str(bad_home): usage_reply(0.1),
+                str(fail_home): 1,
+            },
+        )
+
+        # Electron renderer/helper processes do not count as active T3 Code.
+        self.process("/opt/t3code", ["t3code", "--type=renderer"])
+        self.process("/opt/t3code", ["t3code", "--require", "server.mjs"])
+        panels = {panel["name"]: panel for panel in self.refresh()}
+        self.assertTrue(all(panel["status"] == "inactive" for panel in panels.values()))
+        self.assertFalse(self.events.exists())
+
+        # Launching T3 Code desktop activates only T3 accounts (not hub-only) and refreshes them.
+        self.process("/opt/t3code", ["t3code"])
+        panels = {panel["name"]: panel for panel in self.refresh()}
+        self.assertEqual(panels["hubonly@example.com"]["status"], "inactive")
+        self.assertEqual(panels["jp@example.com"]["status"], "ok")
+        self.assertEqual(panels["jp@example.com"]["sources"], ["T3 Code (Antigravity_JP)"])
+        self.assertEqual(panels["jp@example.com"]["windows"][0]["usedPercent"], 25.0)
+        self.assertEqual(panels["us@example.com"]["status"], "ok")
+        self.assertEqual(panels["us@example.com"]["sources"], ["T3 Code (Antigravity_US)"])
+        self.assertEqual(panels["us@example.com"]["windows"][0]["usedPercent"], 75.0)
+        # Mismatched usage-home email is never queried.
+        self.assertEqual(panels["mismatch@example.com"]["status"], "unavailable")
+        self.assertEqual(panels["mismatch@example.com"]["sources"], ["T3 Code"])
+        # Failing account does not block healthy accounts, and records its own retry backoff.
+        self.assertEqual(panels["fail@example.com"]["status"], "unavailable")
+        fail_retry = self.cache / f'{panels["fail@example.com"]["id"]}-retry.json'
+        self.assertTrue(fail_retry.exists())
+        # --version is checked only once across parallel account queries.
+        events = self.events.read_text().splitlines()
+        self.assertEqual(events.count("--version"), 1)
+        self.assertEqual(events.count("--log-file"), 3)
+
+        # Fresh caches and backed-off accounts skip subsequent refreshes without running agy.
+        self.refresh()
+        self.assertEqual(self.events.read_text().splitlines(), events)
+
+    def test_standalone_cli_account_discovery_and_refresh(self):
+        home = Path(self.env["HOME"])
+        cli_dir = home / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        tok = cli_dir / "antigravity-oauth-token"
+        tok.write_text(json.dumps({"id_token_email": "cli@example.com", "token": "secret"}))
+        tok.chmod(0o600)
+
+        self.fake_cli(self.reply(), version="1.5.26")
+        # T3 Code alone does not activate a CLI-only account.
+        self.process("/opt/t3code", ["t3code"])
+        panel, = self.refresh()
+        self.assertEqual(panel["name"], "cli@example.com")
+        self.assertEqual(panel["sources"], ["Antigravity CLI"])
+        self.assertEqual(panel["status"], "inactive")
+        self.assertFalse(self.events.exists())
+
+        # Interactive agy CLI activates and refreshes the CLI account.
+        self.launch_cli()
+        panel, = self.refresh()
+        self.assertEqual(panel["status"], "ok")
+        self.assertEqual(panel["windows"][-1]["usedPercent"], 25.0)
+        self.assertEqual(self.events.read_text().splitlines(), ["--version", "--log-file"])
 
     def test_retry_survives_interrupted_widget_process(self):
         self.launch_cli()

@@ -61,8 +61,35 @@ QtObject {
         return value.trim();
     }
 
+    function isAntigravityAccountServiceId(serviceId) {
+        return typeof serviceId === "string" && /^antigravity-[0-9a-fA-F]{64}$/.test(serviceId);
+    }
+
+    function isAntigravityServiceId(serviceId) {
+        return serviceId === "antigravity" || isAntigravityAccountServiceId(serviceId);
+    }
+
+    function serviceFamily(serviceId) {
+        if (isAntigravityServiceId(serviceId))
+            return "antigravity";
+        return typeof serviceId === "string" ? serviceId : "";
+    }
+
+    function isUsableServiceName(serviceId, rawName) {
+        if (typeof rawName !== "string")
+            return false;
+        const trimmed = rawName.trim();
+        if (!trimmed)
+            return false;
+        if (isAntigravityAccountServiceId(serviceId)) {
+            if (trimmed.toLowerCase() === serviceId.toLowerCase() || isAntigravityAccountServiceId(trimmed))
+                return false;
+        }
+        return true;
+    }
+
     function knownBucketMinutes(serviceId, label) {
-        if (serviceId === "antigravity") {
+        if (isAntigravityServiceId(serviceId)) {
             if (label === "gemini-5h" || label === "3p-5h")
                 return 300;
             if (label === "gemini-weekly" || label === "3p-weekly")
@@ -78,9 +105,106 @@ QtObject {
             return "Claude";
         if (serviceId === "antigravity")
             return "Antigravity";
+        if (isAntigravityAccountServiceId(serviceId))
+            return Catalog.translate("Antigravity account", locale);
         if (!serviceId)
             return Catalog.translate("Quota", locale);
         return serviceId.charAt(0).toUpperCase() + serviceId.slice(1);
+    }
+
+    function resolveServiceDisplayName(serviceId, services, locale, persistedDiscovered, knownServiceNames) {
+        const svcList = toArray(services);
+        for (let i = 0; i < svcList.length; i++) {
+            const svc = svcList[i];
+            if (svc && svc.id === serviceId && isUsableServiceName(serviceId, svc.name))
+                return svc.name.trim();
+        }
+        if (knownServiceNames && typeof knownServiceNames === "object") {
+            const mapped = knownServiceNames[serviceId];
+            if (isUsableServiceName(serviceId, mapped))
+                return mapped.trim();
+        }
+        const disc = toArray(persistedDiscovered);
+        for (let d = 0; d < disc.length; d++) {
+            const item = disc[d];
+            if (item && item.serviceId === serviceId && isUsableServiceName(serviceId, item.serviceName))
+                return item.serviceName.trim();
+        }
+        return serviceDisplayName(serviceId, locale);
+    }
+
+    function extractKnownServiceNames(services, existingNames) {
+        const out = {};
+        if (existingNames && typeof existingNames === "object") {
+            for (const key in existingNames) {
+                if (isUsableServiceName(key, existingNames[key]))
+                    out[key] = existingNames[key].trim();
+            }
+        }
+        const svcList = toArray(services);
+        for (let i = 0; i < svcList.length; i++) {
+            const svc = svcList[i];
+            if (!svc || !svc.id)
+                continue;
+            if (isUsableServiceName(svc.id, svc.name))
+                out[svc.id] = svc.name.trim();
+        }
+        return out;
+    }
+
+    function buildAccountBarLabels(accountPairs) {
+        const list = toArray(accountPairs);
+        const parsed = [];
+        const localCounts = {};
+        const localDomainCounts = {};
+
+        for (let i = 0; i < list.length; i++) {
+            const item = list[i];
+            if (!item || !item.id)
+                continue;
+            const rawName = typeof item.name === "string" ? item.name.trim() : "";
+            const atIdx = rawName.indexOf("@");
+            if (atIdx > 0 && atIdx < rawName.length - 1) {
+                const local = rawName.slice(0, atIdx);
+                const domain = rawName.slice(atIdx + 1);
+                const dotIdx = domain.indexOf(".");
+                const domainShort = dotIdx > 0 ? domain.slice(0, dotIdx) : domain;
+                const localKey = local.toLowerCase();
+                const localDomainKey = (local + "@" + domainShort).toLowerCase();
+                localCounts[localKey] = (localCounts[localKey] || 0) + 1;
+                localDomainCounts[localDomainKey] = (localDomainCounts[localDomainKey] || 0) + 1;
+                parsed.push({
+                    id: item.id,
+                    isEmail: true,
+                    full: rawName,
+                    local: local,
+                    localKey: localKey,
+                    localDomain: local + "@" + domainShort,
+                    localDomainKey: localDomainKey
+                });
+            } else {
+                parsed.push({
+                    id: item.id,
+                    isEmail: false,
+                    full: rawName
+                });
+            }
+        }
+
+        const out = {};
+        for (let j = 0; j < parsed.length; j++) {
+            const p = parsed[j];
+            if (!p.isEmail) {
+                out[p.id] = p.full;
+            } else if ((localCounts[p.localKey] || 0) <= 1) {
+                out[p.id] = p.local;
+            } else if ((localDomainCounts[p.localDomainKey] || 0) <= 1) {
+                out[p.id] = p.localDomain;
+            } else {
+                out[p.id] = p.full;
+            }
+        }
+        return out;
     }
 
     function serviceIconName(serviceId) {
@@ -88,7 +212,7 @@ QtObject {
             return "terminal";
         if (serviceId === "claude")
             return "auto_awesome";
-        if (serviceId === "antigravity")
+        if (isAntigravityServiceId(serviceId))
             return "rocket_launch";
         return "data_usage";
     }
@@ -98,7 +222,7 @@ QtObject {
             return 0;
         if (serviceId === "claude")
             return 1;
-        if (serviceId === "antigravity")
+        if (isAntigravityServiceId(serviceId))
             return 2;
         return 3;
     }
@@ -207,7 +331,7 @@ QtObject {
 
     function windowModelGroup(serviceId, label) {
         const cleaned = cleanWindowLabel(label).toLowerCase();
-        if (serviceId === "antigravity") {
+        if (isAntigravityServiceId(serviceId)) {
             if (cleaned === "gemini" || cleaned.indexOf("gemini-") === 0 || cleaned.indexOf("gemini_") === 0)
                 return "gemini";
             if (cleaned === "3p" || cleaned.indexOf("3p-") === 0 || cleaned.indexOf("3p_") === 0)
@@ -285,7 +409,7 @@ QtObject {
 
     function windowFriendlyName(serviceId, label, minutes, locale) {
         const cleaned = cleanWindowLabel(label);
-        if (serviceId === "antigravity") {
+        if (isAntigravityServiceId(serviceId)) {
             if (cleaned === "gemini-5h")
                 return Catalog.translate("Gemini 5-hour", locale);
             if (cleaned === "gemini-weekly")
@@ -306,7 +430,7 @@ QtObject {
         if (!cleaned)
             return windowShortLabel(minutes) || "--";
 
-        if (serviceId === "antigravity") {
+        if (isAntigravityServiceId(serviceId)) {
             if (cleaned === "gemini-5h")
                 return compact ? "G5h" : "Gem 5h";
             if (cleaned === "gemini-weekly")
@@ -334,7 +458,7 @@ QtObject {
             const dur = windowShortLabel(minutes);
             return dur || "?";
         }
-        if (serviceId === "antigravity") {
+        if (isAntigravityServiceId(serviceId)) {
             if (cleaned === "gemini-5h")
                 return "G5";
             if (cleaned === "gemini-weekly")
@@ -367,17 +491,57 @@ QtObject {
         return "other";
     }
 
-    function presetWindowDescriptors() {
+    function antigravityPresetBuckets() {
         return [
+            { label: "gemini-5h", minutes: 300 },
+            { label: "gemini-weekly", minutes: 10080 },
+            { label: "3p-5h", minutes: 300 },
+            { label: "3p-weekly", minutes: 10080 }
+        ];
+    }
+
+    function isAntigravityPresetLabel(label) {
+        const cleaned = cleanWindowLabel(label);
+        return cleaned === "gemini-5h"
+            || cleaned === "gemini-weekly"
+            || cleaned === "3p-5h"
+            || cleaned === "3p-weekly";
+    }
+
+    function antigravityPresetDescriptorsForService(serviceId) {
+        const sid = isAntigravityServiceId(serviceId) ? serviceId : "antigravity";
+        const buckets = antigravityPresetBuckets();
+        const out = [];
+        for (let i = 0; i < buckets.length; i++) {
+            const b = buckets[i];
+            out.push({
+                id: sid + ":b:" + b.label,
+                serviceId: sid,
+                label: b.label,
+                minutes: b.minutes,
+                isPreset: true
+            });
+        }
+        return out;
+    }
+
+    function basePresetWindowDescriptors(includeGenericAntigravity) {
+        const out = [
             { id: "codex:m300", serviceId: "codex", label: "", minutes: 300, isPreset: true },
             { id: "codex:m10080", serviceId: "codex", label: "", minutes: 10080, isPreset: true },
             { id: "claude:m300", serviceId: "claude", label: "", minutes: 300, isPreset: true },
-            { id: "claude:m10080", serviceId: "claude", label: "", minutes: 10080, isPreset: true },
-            { id: "antigravity:b:gemini-5h", serviceId: "antigravity", label: "gemini-5h", minutes: 300, isPreset: true },
-            { id: "antigravity:b:gemini-weekly", serviceId: "antigravity", label: "gemini-weekly", minutes: 10080, isPreset: true },
-            { id: "antigravity:b:3p-5h", serviceId: "antigravity", label: "3p-5h", minutes: 300, isPreset: true },
-            { id: "antigravity:b:3p-weekly", serviceId: "antigravity", label: "3p-weekly", minutes: 10080, isPreset: true }
+            { id: "claude:m10080", serviceId: "claude", label: "", minutes: 10080, isPreset: true }
         ];
+        if (includeGenericAntigravity !== false) {
+            const ag = antigravityPresetDescriptorsForService("antigravity");
+            for (let i = 0; i < ag.length; i++)
+                out.push(ag[i]);
+        }
+        return out;
+    }
+
+    function presetWindowDescriptors() {
+        return basePresetWindowDescriptors(true);
     }
 
     function normalizeWindow(raw, orderIndex, serviceId) {
@@ -537,11 +701,31 @@ QtObject {
         return accounts;
     }
 
+    function normalizeSources(rawSources) {
+        const list = toArray(rawSources);
+        const seen = {};
+        const out = [];
+        for (let i = 0; i < list.length; i++) {
+            if (typeof list[i] !== "string")
+                continue;
+            const src = list[i].trim();
+            if (!src)
+                continue;
+            const srcKey = src.toLowerCase();
+            if (!seen[srcKey]) {
+                seen[srcKey] = true;
+                out.push(src);
+            }
+        }
+        return out;
+    }
+
     function normalizeService(raw) {
         if (!raw || typeof raw !== "object")
             return null;
         const id = typeof raw.id === "string" && raw.id.length > 0 ? raw.id : "unknown";
-        const name = typeof raw.name === "string" && raw.name.length > 0 ? raw.name : serviceDisplayName(id, "en");
+        const rawName = typeof raw.name === "string" ? raw.name.trim() : "";
+        const name = isUsableServiceName(id, rawName) ? rawName : serviceDisplayName(id, "en");
         const status = (raw.status === "ok" || raw.status === "stale" || raw.status === "inactive" || raw.status === "unavailable")
             ? raw.status
             : "unavailable";
@@ -578,10 +762,13 @@ QtObject {
         }
 
         const accounts = normalizeAccounts(raw.accounts);
+        const sources = normalizeSources(raw.sources);
 
         return {
             id: id,
             name: name,
+            serviceFamily: serviceFamily(id),
+            isAntigravityAccount: isAntigravityAccountServiceId(id),
             iconName: serviceIconName(id),
             status: status,
             message: message,
@@ -590,6 +777,8 @@ QtObject {
             hasWindows: windows.length > 0,
             accounts: accounts,
             hasAccounts: accounts.length > 0,
+            sources: sources,
+            hasSources: sources.length > 0,
             minRemainingPercent: minRemaining,
             synthetic: false
         };
@@ -691,12 +880,15 @@ QtObject {
             const parsed = parseWindowId(id);
             if (!parsed)
                 continue;
-            byId[id] = {
+            const entry = {
                 id: id,
                 serviceId: parsed.serviceId,
                 label: parsed.label,
                 minutes: positiveInt(item.minutes) !== null ? positiveInt(item.minutes) : parsed.minutes
             };
+            if (isUsableServiceName(parsed.serviceId, item.serviceName))
+                entry.serviceName = item.serviceName.trim();
+            byId[id] = entry;
             order.push(id);
         }
 
@@ -713,12 +905,15 @@ QtObject {
                     continue;
                 if (!byId[id])
                     order.push(id);
-                byId[id] = {
+                const nextEntry = {
                     id: id,
                     serviceId: svc.id,
                     label: cleanWindowLabel(win.label),
                     minutes: positiveInt(win.minutes)
                 };
+                if (isUsableServiceName(svc.id, svc.name))
+                    nextEntry.serviceName = svc.name.trim();
+                byId[id] = nextEntry;
             }
         }
 
@@ -728,13 +923,94 @@ QtObject {
         return result;
     }
 
+    function findLegacyAntigravityMatch(parsedWindow, services) {
+        if (!parsedWindow || parsedWindow.serviceId !== "antigravity")
+            return null;
+        const svcList = toArray(services);
+        const accountSvcs = [];
+        for (let i = 0; i < svcList.length; i++) {
+            const svc = svcList[i];
+            if (!svc || !svc.id)
+                continue;
+            if (svc.id === "antigravity")
+                return null;
+            if (isAntigravityAccountServiceId(svc.id))
+                accountSvcs.push(svc);
+        }
+        if (accountSvcs.length === 0)
+            return null;
+
+        const matching = [];
+        for (let j = 0; j < accountSvcs.length; j++) {
+            const acct = accountSvcs[j];
+            const wins = toArray(acct.windows);
+            for (let w = 0; w < wins.length; w++) {
+                const win = wins[w];
+                const sameBucket = parsedWindow.kind === "bucket"
+                    && cleanWindowLabel(win.label) === parsedWindow.label;
+                const sameDuration = parsedWindow.kind === "duration"
+                    && !win.hasLabel
+                    && win.minutes === parsedWindow.minutes;
+                if (sameBucket || sameDuration) {
+                    matching.push({ service: acct, window: win });
+                    break;
+                }
+            }
+        }
+        if (matching.length === 1)
+            return matching[0];
+        if (matching.length > 1) {
+            const matchingSvcs = [];
+            for (let m = 0; m < matching.length; m++)
+                matchingSvcs.push(matching[m].service);
+            const bestSvc = pickDefaultService(matchingSvcs);
+            for (let k = 0; k < matching.length; k++) {
+                if (bestSvc && matching[k].service.id === bestSvc.id)
+                    return matching[k];
+            }
+            return matching[0];
+        }
+
+        const bestFallback = pickDefaultService(accountSvcs);
+        return bestFallback ? { service: bestFallback, window: null } : null;
+    }
+
     // Build structured service -> model groups -> window items for the Settings picker
-    function buildWindowCatalog(services, persistedDiscovered, selectedIds, locale) {
-        const presetList = presetWindowDescriptors();
+    function buildWindowCatalog(services, persistedDiscovered, selectedIds, locale, knownServiceNames) {
+        const svcList = toArray(services);
+        const svcMap = {};
+        const liveAccountServiceIds = [];
+        let hasLegacyAntigravityLive = false;
+
+        for (let s = 0; s < svcList.length; s++) {
+            const svc = svcList[s];
+            if (!svc || !svc.id)
+                continue;
+            svcMap[svc.id] = svc;
+            if (isAntigravityAccountServiceId(svc.id))
+                liveAccountServiceIds.push(svc.id);
+            else if (svc.id === "antigravity")
+                hasLegacyAntigravityLive = true;
+        }
+
+        const hasLiveAccountServices = liveAccountServiceIds.length > 0;
+        const includeGenericAntigravity = !hasLiveAccountServices || hasLegacyAntigravityLive;
+
+        const presetList = basePresetWindowDescriptors(includeGenericAntigravity);
+        for (let a = 0; a < liveAccountServiceIds.length; a++) {
+            const acctPresets = antigravityPresetDescriptorsForService(liveAccountServiceIds[a]);
+            for (let ap = 0; ap < acctPresets.length; ap++)
+                presetList.push(acctPresets[ap]);
+        }
+
         const presetIds = {};
         const byId = {};
-        const serviceIdsOrder = ["codex", "claude", "antigravity"];
-        const serviceSeen = { codex: true, claude: true, antigravity: true };
+        const serviceIdsOrder = ["codex", "claude"];
+        const serviceSeen = { codex: true, claude: true };
+        if (includeGenericAntigravity) {
+            serviceIdsOrder.push("antigravity");
+            serviceSeen["antigravity"] = true;
+        }
 
         function ensureService(sid) {
             if (!serviceSeen[sid]) {
@@ -743,7 +1019,7 @@ QtObject {
             }
         }
 
-        // 1. Common presets
+        // 1. Common presets (including 4 independent presets for every live Antigravity account, even with windows=[])
         for (let i = 0; i < presetList.length; i++) {
             const p = presetList[i];
             presetIds[p.id] = true;
@@ -761,7 +1037,7 @@ QtObject {
             };
         }
 
-        // 2. Persisted discovered windows
+        // 2. Persisted discovered windows (skip stale generic antigravity and non-live account ghosts)
         const disc = toArray(persistedDiscovered);
         for (let d = 0; d < disc.length; d++) {
             const item = disc[d];
@@ -770,15 +1046,21 @@ QtObject {
             const parsed = parseWindowId(item.id);
             if (!parsed)
                 continue;
+            if (parsed.serviceId === "antigravity" && !includeGenericAntigravity)
+                continue;
+            if (isAntigravityAccountServiceId(parsed.serviceId) && !svcMap[parsed.serviceId])
+                continue;
             ensureService(parsed.serviceId);
             if (!byId[parsed.id]) {
+                const isKnownPreset = !!presetIds[parsed.id]
+                    || (isAntigravityServiceId(parsed.serviceId) && isAntigravityPresetLabel(parsed.label));
                 byId[parsed.id] = {
                     id: parsed.id,
                     serviceId: parsed.serviceId,
                     label: parsed.label,
                     minutes: positiveInt(item.minutes) !== null ? positiveInt(item.minutes) : parsed.minutes,
-                    isPreset: !!presetIds[parsed.id],
-                    isDiscovered: !presetIds[parsed.id],
+                    isPreset: isKnownPreset,
+                    isDiscovered: !isKnownPreset,
                     isAvailable: false,
                     liveStatus: "unavailable",
                     remainingPercent: null
@@ -789,13 +1071,10 @@ QtObject {
         }
 
         // 3. Live windows from latest quota.py scan
-        const svcMap = {};
-        const svcList = toArray(services);
         for (let s = 0; s < svcList.length; s++) {
             const svc = svcList[s];
             if (!svc || !svc.id)
                 continue;
-            svcMap[svc.id] = svc;
             ensureService(svc.id);
             const wins = toArray(svc.windows);
             for (let w = 0; w < wins.length; w++) {
@@ -803,14 +1082,17 @@ QtObject {
                 const id = canonicalizeWindowId(win.id);
                 if (!id)
                     continue;
+                const cleanedLbl = cleanWindowLabel(win.label);
+                const isKnownPreset = !!presetIds[id]
+                    || (isAntigravityServiceId(svc.id) && isAntigravityPresetLabel(cleanedLbl));
                 if (!byId[id]) {
                     byId[id] = {
                         id: id,
                         serviceId: svc.id,
-                        label: cleanWindowLabel(win.label),
+                        label: cleanedLbl,
                         minutes: positiveInt(win.minutes),
-                        isPreset: !!presetIds[id],
-                        isDiscovered: !presetIds[id],
+                        isPreset: isKnownPreset,
+                        isDiscovered: !isKnownPreset,
                         isAvailable: true,
                         liveStatus: svc.status,
                         remainingPercent: win.remainingPercent
@@ -825,7 +1107,8 @@ QtObject {
             }
         }
 
-        // 4. Preserve any currently selected custom IDs even if absent from presets & live scan
+        // 4. Preserve selected state; keep custom non-Antigravity IDs in catalog, while legacy/removed
+        //    Antigravity selections stay manageable in Selected Order without spawning duplicate or hash cards.
         const selList = normalizeSelectedWindowIds(selectedIds);
         const selSet = {};
         for (let k = 0; k < selList.length; k++) {
@@ -835,14 +1118,19 @@ QtObject {
                 const parsed = parseWindowId(id);
                 if (!parsed)
                     continue;
+                if (parsed.serviceId === "antigravity" && !includeGenericAntigravity)
+                    continue;
+                if (isAntigravityAccountServiceId(parsed.serviceId) && !svcMap[parsed.serviceId])
+                    continue;
                 ensureService(parsed.serviceId);
+                const isKnownPreset = isAntigravityServiceId(parsed.serviceId) && isAntigravityPresetLabel(parsed.label);
                 byId[id] = {
                     id: id,
                     serviceId: parsed.serviceId,
                     label: parsed.label,
                     minutes: parsed.minutes,
-                    isPreset: false,
-                    isDiscovered: true,
+                    isPreset: isKnownPreset,
+                    isDiscovered: !isKnownPreset,
                     isAvailable: false,
                     liveStatus: "unavailable",
                     remainingPercent: null
@@ -862,6 +1150,11 @@ QtObject {
             if (itemsForSvc.length === 0)
                 continue;
 
+            const liveSvc = svcMap[sid] || null;
+            const resolvedServiceName = resolveServiceDisplayName(sid, svcList, locale, persistedDiscovered, knownServiceNames);
+            const isAcctSvc = isAntigravityAccountServiceId(sid);
+            const svcSources = liveSvc ? toArray(liveSvc.sources) : [];
+
             const groupBuckets = {};
             const groupOrderList = [];
             for (let ii = 0; ii < itemsForSvc.length; ii++) {
@@ -875,7 +1168,9 @@ QtObject {
                 groupBuckets[mg].push({
                     id: it.id,
                     serviceId: sid,
-                    serviceName: serviceDisplayName(sid, locale),
+                    serviceFamily: serviceFamily(sid),
+                    isAntigravityAccount: isAcctSvc,
+                    serviceName: resolvedServiceName,
                     label: it.label,
                     minutes: it.minutes,
                     modelGroup: mg,
@@ -922,13 +1217,16 @@ QtObject {
                 });
             }
 
-            const liveSvc = svcMap[sid] || null;
             serviceGroups.push({
                 serviceId: sid,
-                serviceName: serviceDisplayName(sid, locale),
+                serviceFamily: serviceFamily(sid),
+                isAntigravityAccount: isAcctSvc,
+                serviceName: resolvedServiceName,
                 detected: liveSvc !== null,
                 status: liveSvc ? liveSvc.status : "unavailable",
                 hasWindows: liveSvc ? Boolean(liveSvc.hasWindows) : false,
+                sources: svcSources,
+                hasSources: svcSources.length > 0,
                 modelGroups: modelGroups
             });
         }
@@ -939,12 +1237,14 @@ QtObject {
         };
     }
 
-    function describeWindowId(windowId, services, locale) {
+    function describeWindowId(windowId, services, locale, persistedDiscovered, knownServiceNames) {
         const parsed = parseWindowId(windowId);
         if (!parsed) {
             return {
                 id: String(windowId || ""),
                 serviceId: "unknown",
+                serviceFamily: "unknown",
+                isAntigravityAccount: false,
                 serviceName: Catalog.translate("Unrecognized service", locale),
                 displayName: String(windowId || ""),
                 rawTag: String(windowId || ""),
@@ -958,10 +1258,16 @@ QtObject {
         const svcList = toArray(services);
         let foundSvc = null;
         let foundWin = null;
+        let hasLiveAccountServices = false;
         for (let s = 0; s < svcList.length; s++) {
-            if (svcList[s].id !== parsed.serviceId)
+            const svc = svcList[s];
+            if (!svc || !svc.id)
                 continue;
-            foundSvc = svcList[s];
+            if (isAntigravityAccountServiceId(svc.id))
+                hasLiveAccountServices = true;
+            if (svc.id !== parsed.serviceId)
+                continue;
+            foundSvc = svc;
             const wins = toArray(foundSvc.windows);
             for (let w = 0; w < wins.length; w++) {
                 if (wins[w].id === parsed.id) {
@@ -969,15 +1275,29 @@ QtObject {
                     break;
                 }
             }
-            break;
+        }
+
+        let isLegacyFallback = false;
+        if (!foundSvc && parsed.serviceId === "antigravity" && hasLiveAccountServices) {
+            isLegacyFallback = true;
+            const legacyMatch = findLegacyAntigravityMatch(parsed, svcList);
+            if (legacyMatch) {
+                foundSvc = legacyMatch.service;
+                foundWin = legacyMatch.window;
+            }
         }
 
         const mins = foundWin && foundWin.minutes !== null ? foundWin.minutes : parsed.minutes;
         const mg = windowModelGroup(parsed.serviceId, parsed.label);
+        const svcName = isLegacyFallback
+            ? Catalog.translate("Antigravity (Legacy)", locale)
+            : resolveServiceDisplayName(parsed.serviceId, svcList, locale, persistedDiscovered, knownServiceNames);
         return {
             id: parsed.id,
             serviceId: parsed.serviceId,
-            serviceName: serviceDisplayName(parsed.serviceId, locale),
+            serviceFamily: serviceFamily(parsed.serviceId),
+            isAntigravityAccount: isAntigravityAccountServiceId(parsed.serviceId),
+            serviceName: svcName,
             displayName: windowFriendlyName(parsed.serviceId, parsed.label, mins, locale),
             rawTag: parsed.label ? parsed.label : windowShortLabel(mins),
             modelGroupBadge: modelGroupShortBadge(mg),
@@ -1047,6 +1367,16 @@ QtObject {
         if (mode === "all")
             return list;
 
+        if (mode === "antigravity") {
+            const matched = [];
+            for (let i = 0; i < list.length; i++) {
+                if (isAntigravityServiceId(list[i].id))
+                    matched.push(list[i]);
+            }
+            if (matched.length > 0)
+                return matched;
+        }
+
         if (mode === "codex" || mode === "claude" || mode === "antigravity") {
             for (let i = 0; i < list.length; i++) {
                 if (list[i].id === mode)
@@ -1055,6 +1385,8 @@ QtObject {
             return [{
                 id: mode,
                 name: serviceDisplayName(mode, "en"),
+                serviceFamily: serviceFamily(mode),
+                isAntigravityAccount: false,
                 iconName: serviceIconName(mode),
                 status: "unavailable",
                 message: serviceDisplayName(mode, "en") + " quota source not detected.",
@@ -1063,6 +1395,8 @@ QtObject {
                 hasWindows: false,
                 accounts: [],
                 hasAccounts: false,
+                sources: [],
+                hasSources: false,
                 minRemainingPercent: null,
                 synthetic: true
             }];
@@ -1070,6 +1404,50 @@ QtObject {
 
         const best = pickDefaultService(list);
         return best ? [best] : [];
+    }
+
+    function _attachAccountBarLabels(groups, services) {
+        const svcList = toArray(services);
+        const grpList = toArray(groups);
+        const agSeen = {};
+        const agAccountPairs = [];
+        let agServiceCount = 0;
+
+        for (let s = 0; s < svcList.length; s++) {
+            const svc = svcList[s];
+            if (!svc || !svc.id || !isAntigravityServiceId(svc.id))
+                continue;
+            if (!agSeen[svc.id]) {
+                agSeen[svc.id] = true;
+                agServiceCount++;
+                if (isAntigravityAccountServiceId(svc.id))
+                    agAccountPairs.push({ id: svc.id, name: svc.name });
+            }
+        }
+        for (let g = 0; g < grpList.length; g++) {
+            const grp = grpList[g];
+            if (!grp || !grp.serviceId || !isAntigravityServiceId(grp.serviceId))
+                continue;
+            if (!agSeen[grp.serviceId]) {
+                agSeen[grp.serviceId] = true;
+                agServiceCount++;
+                if (isAntigravityAccountServiceId(grp.serviceId))
+                    agAccountPairs.push({ id: grp.serviceId, name: grp.serviceName });
+            }
+        }
+
+        const labelMap = buildAccountBarLabels(agAccountPairs);
+        const showLabels = agServiceCount >= 2;
+        for (let k = 0; k < grpList.length; k++) {
+            const grp = grpList[k];
+            const isAcct = isAntigravityAccountServiceId(grp.serviceId);
+            const barLbl = isAcct ? (labelMap[grp.serviceId] || "") : "";
+            grp.serviceFamily = serviceFamily(grp.serviceId);
+            grp.isAntigravityAccount = isAcct;
+            grp.accountBarLabel = barLbl;
+            grp.showAccountLabel = isAcct && showLabels && barLbl.length > 0;
+        }
+        return grpList;
     }
 
     function sortBarEntries(entries, barSortMode) {
@@ -1104,9 +1482,10 @@ QtObject {
     // Unified bar selection model supporting both:
     // - "custom" mode: exact user-selected windows across services, NO cap, NO silent fallback on empty/missing!
     // - Legacy modes ("auto", "all", "codex", "claude", "antigravity"): backwards-compatible service selection.
-    function selectBarGroups(services, serviceMode, selectedWindows, barSortMode) {
+    function selectBarGroups(services, serviceMode, selectedWindows, barSortMode, knownServiceNames, locale) {
         const list = toArray(services);
         const mode = serviceMode || "auto";
+        const effectiveLocale = locale || "en";
 
         if (mode === "custom") {
             const chosenIds = normalizeSelectedWindowIds(selectedWindows);
@@ -1116,6 +1495,7 @@ QtObject {
                     emptySelection: true,
                     groups: [],
                     selectedWindowIds: [],
+                    pinnedWindowIds: [],
                     selectedServiceIds: [],
                     totalWindows: 0
                 };
@@ -1138,8 +1518,18 @@ QtObject {
 
             const entries = [];
             const selectedServiceSet = {};
+            const pinnedWindowSet = {};
+            const pinnedWindowIds = [];
+            function addPinnedWindow(wid) {
+                if (wid && !pinnedWindowSet[wid]) {
+                    pinnedWindowSet[wid] = true;
+                    pinnedWindowIds.push(wid);
+                }
+            }
+
             for (let i = 0; i < chosenIds.length; i++) {
                 const id = chosenIds[i];
+                addPinnedWindow(id);
                 const liveHit = winById[id];
                 if (liveHit) {
                     selectedServiceSet[liveHit.service.id] = true;
@@ -1153,18 +1543,41 @@ QtObject {
                         _selOrder: i
                     });
                 } else {
+                    const parsed = parseWindowId(id);
+                    const legacyHit = (parsed && parsed.serviceId === "antigravity")
+                        ? findLegacyAntigravityMatch(parsed, list)
+                        : null;
+                    if (legacyHit && legacyHit.window) {
+                        selectedServiceSet["antigravity"] = true;
+                        selectedServiceSet[legacyHit.service.id] = true;
+                        addPinnedWindow(legacyHit.window.id);
+                        entries.push({
+                            id: id,
+                            serviceId: "antigravity",
+                            serviceName: serviceDisplayName("antigravity", effectiveLocale),
+                            serviceStatus: legacyHit.service.status,
+                            windowData: legacyHit.window,
+                            missing: false,
+                            _selOrder: i
+                        });
+                        continue;
+                    }
+
                     const placeholder = createPlaceholderWindow(id);
                     if (!placeholder)
                         continue;
                     selectedServiceSet[placeholder.serviceId] = true;
-                    const parentSvc = svcById[placeholder.serviceId] || null;
+                    const parentSvc = svcById[placeholder.serviceId] || (legacyHit ? legacyHit.service : null);
                     const missingStatus = (parentSvc && parentSvc.status === "inactive")
                         ? "inactive"
                         : "unavailable";
+                    const fallbackName = placeholder.serviceId === "antigravity"
+                        ? serviceDisplayName("antigravity", effectiveLocale)
+                        : resolveServiceDisplayName(placeholder.serviceId, list, effectiveLocale, null, knownServiceNames);
                     entries.push({
                         id: id,
                         serviceId: placeholder.serviceId,
-                        serviceName: parentSvc ? parentSvc.name : serviceDisplayName(placeholder.serviceId, "en"),
+                        serviceName: fallbackName,
                         serviceStatus: missingStatus,
                         windowData: placeholder,
                         missing: true,
@@ -1201,11 +1614,14 @@ QtObject {
                 }
             }
 
+            _attachAccountBarLabels(groups, list);
+
             return {
                 mode: "custom",
                 emptySelection: false,
                 groups: groups,
                 selectedWindowIds: chosenIds,
+                pinnedWindowIds: pinnedWindowIds,
                 selectedServiceIds: Object.keys(selectedServiceSet),
                 totalWindows: ordered.length
             };
@@ -1251,11 +1667,14 @@ QtObject {
             });
         }
 
+        _attachAccountBarLabels(groups, list);
+
         return {
             mode: mode,
             emptySelection: false,
             groups: groups,
             selectedWindowIds: activeWindowIds,
+            pinnedWindowIds: activeWindowIds,
             selectedServiceIds: activeServiceIds,
             totalWindows: totalWindows
         };

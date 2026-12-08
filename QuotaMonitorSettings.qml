@@ -24,6 +24,7 @@ PluginSettings {
     property bool currentShowText: true
     property var selectedWindows: []
     property var discoveredWindows: []
+    property var knownServiceNames: ({})
     property var liveServices: []
     property bool isScanning: false
     property string scanStatusText: ""
@@ -35,14 +36,21 @@ PluginSettings {
         root.liveServices,
         root.discoveredWindows,
         root.selectedWindows,
-        i18n.effectiveLocale
+        i18n.effectiveLocale,
+        root.knownServiceNames
     )
 
     readonly property var selectedDescriptors: {
         const out = [];
         const ids = logic.normalizeSelectedWindowIds(root.selectedWindows);
         for (let i = 0; i < ids.length; i++)
-            out.push(logic.describeWindowId(ids[i], root.liveServices, i18n.effectiveLocale));
+            out.push(logic.describeWindowId(
+                ids[i],
+                root.liveServices,
+                i18n.effectiveLocale,
+                root.discoveredWindows,
+                root.knownServiceNames
+            ));
         return out;
     }
 
@@ -62,11 +70,12 @@ PluginSettings {
     readonly property var quotaCommand: ["python3", root.scriptPath]
 
     function serviceAccentColor(serviceId) {
-        if (serviceId === "codex")
+        const family = logic.serviceFamily(serviceId);
+        if (family === "codex")
             return Theme.primary;
-        if (serviceId === "claude")
+        if (family === "claude")
             return Theme.secondary;
-        if (serviceId === "antigravity")
+        if (family === "antigravity")
             return Theme.info;
         return Theme.info;
     }
@@ -102,6 +111,7 @@ PluginSettings {
         currentShowText = rawShowText !== undefined ? Boolean(rawShowText) : true;
         selectedWindows = logic.normalizeSelectedWindowIds(root.loadValue("selectedWindows", []));
         discoveredWindows = logic.toArray(root.loadState("discoveredWindows", []));
+        knownServiceNames = logic.extractKnownServiceNames([], root.loadState("serviceNames", {}));
     }
 
     function saveSelectedWindows(nextIds) {
@@ -213,6 +223,10 @@ PluginSettings {
                 const merged = logic.extractDiscoveredWindows(parsed.services, root.discoveredWindows);
                 root.discoveredWindows = merged;
                 root.saveState("discoveredWindows", merged);
+
+                const mergedNames = logic.extractKnownServiceNames(parsed.services, root.knownServiceNames);
+                root.knownServiceNames = mergedNames;
+                root.saveState("serviceNames", mergedNames);
             }
         }
 
@@ -253,8 +267,10 @@ PluginSettings {
         }
 
         function onPluginStateChanged(changedPluginId) {
-            if (changedPluginId === root.pluginId)
+            if (changedPluginId === root.pluginId) {
                 root.discoveredWindows = logic.toArray(root.loadState("discoveredWindows", []));
+                root.knownServiceNames = logic.extractKnownServiceNames([], root.loadState("serviceNames", {}));
+            }
         }
     }
 
@@ -552,6 +568,7 @@ PluginSettings {
                                     spacing: Theme.spacingXS
 
                                     StyledText {
+                                        id: selIndexText
                                         text: (selectedRow.index + 1) + "."
                                         font.pixelSize: Theme.fontSizeXSmall
                                         font.family: Theme.monoFontFamily
@@ -573,10 +590,10 @@ PluginSettings {
                                         text: selectedRow.modelData.serviceName + " · " + selectedRow.modelData.displayName
                                         width: Math.max(
                                             0,
-                                            selInfoRow.width - 18 - 15 - Theme.spacingXS * 2
-                                                - (selStatusText.visible ? (selStatusText.implicitWidth + Theme.spacingXS) : 0)
+                                            selInfoRow.width - selIndexText.implicitWidth - 15 - Theme.spacingXS * 3
+                                                - (selStatusText.visible ? selStatusText.implicitWidth : 0)
                                         )
-                                        elide: Text.ElideRight
+                                        elide: Text.ElideMiddle
                                         maximumLineCount: 1
                                         font.pixelSize: Theme.fontSizeSmall
                                         font.weight: Theme.fontWeightMedium
@@ -669,27 +686,58 @@ PluginSettings {
                         spacing: Theme.spacingS
 
                         // Service header with real SVG logo
-                        Row {
+                        Item {
                             width: parent.width
-                            spacing: Theme.spacingS
+                            implicitHeight: Math.max(svcHeaderRow.implicitHeight, svcStatusBadge.implicitHeight)
+                            height: implicitHeight
 
-                            QuotaServiceLogo {
-                                serviceId: serviceSection.modelData.serviceId
-                                size: 18
-                                serviceStatus: serviceSection.modelData.detected ? serviceSection.modelData.status : "unavailable"
-                                fallbackColor: serviceSection.svcAccent
+                            Row {
+                                id: svcHeaderRow
+                                anchors.left: parent.left
+                                anchors.right: svcStatusBadge.left
+                                anchors.rightMargin: Theme.spacingS
                                 anchors.verticalCenter: parent.verticalCenter
-                            }
+                                spacing: Theme.spacingS
 
-                            StyledText {
-                                text: serviceSection.modelData.serviceName
-                                font.pixelSize: Theme.fontSizeMedium
-                                font.weight: Theme.fontWeightBold
-                                color: Theme.surfaceText
-                                anchors.verticalCenter: parent.verticalCenter
+                                QuotaServiceLogo {
+                                    serviceId: serviceSection.modelData.serviceId
+                                    size: 18
+                                    serviceStatus: serviceSection.modelData.detected ? serviceSection.modelData.status : "unavailable"
+                                    fallbackColor: serviceSection.svcAccent
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+
+                                Column {
+                                    width: Math.max(0, svcHeaderRow.width - 18 - Theme.spacingS)
+                                    spacing: 1
+                                    anchors.verticalCenter: parent.verticalCenter
+
+                                    StyledText {
+                                        width: parent.width
+                                        text: serviceSection.modelData.serviceName
+                                        font.pixelSize: Theme.fontSizeMedium
+                                        font.weight: Theme.fontWeightBold
+                                        color: Theme.surfaceText
+                                        elide: serviceSection.modelData.isAntigravityAccount ? Text.ElideMiddle : Text.ElideRight
+                                        maximumLineCount: 1
+                                    }
+
+                                    StyledText {
+                                        visible: Boolean(serviceSection.modelData.isAntigravityAccount)
+                                        width: parent.width
+                                        text: "Antigravity"
+                                        font.pixelSize: Theme.fontSizeXSmall
+                                        color: Theme.surfaceVariantText
+                                        elide: Text.ElideRight
+                                        maximumLineCount: 1
+                                    }
+                                }
                             }
 
                             Rectangle {
+                                id: svcStatusBadge
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
                                 radius: height / 2
                                 color: root.serviceStatusBg(
                                     serviceSection.modelData.detected,
@@ -697,7 +745,6 @@ PluginSettings {
                                 )
                                 implicitWidth: svcBadgeText.implicitWidth + Theme.spacingS * 1.5
                                 implicitHeight: svcBadgeText.implicitHeight + 4
-                                anchors.verticalCenter: parent.verticalCenter
 
                                 StyledText {
                                     id: svcBadgeText
@@ -715,6 +762,45 @@ PluginSettings {
                                         serviceSection.modelData.detected,
                                         serviceSection.modelData.status
                                     )
+                                }
+                            }
+                        }
+
+                        // Optional account sources (e.g. Antigravity Hub, T3 Code)
+                        Flow {
+                            visible: Boolean(serviceSection.modelData.hasSources)
+                            width: parent.width
+                            spacing: Theme.spacingXS
+
+                            Repeater {
+                                model: logic.toArray(serviceSection.modelData.sources)
+
+                                Rectangle {
+                                    id: settingsSourceChip
+                                    required property string modelData
+
+                                    readonly property bool isHub: logic.isHubAccountSource(modelData)
+
+                                    radius: Theme.cornerRadiusXS
+                                    color: isHub
+                                        ? Theme.withAlpha(serviceSection.svcAccent, 0.16)
+                                        : Theme.cardSurface
+                                    border.width: isHub ? 0 : Theme.outlineWidth
+                                    border.color: Theme.outlineVariant
+                                    implicitWidth: Math.min(svcSectionCol.width, settingsSourceChipText.implicitWidth + 10)
+                                    implicitHeight: settingsSourceChipText.implicitHeight + 4
+
+                                    StyledText {
+                                        id: settingsSourceChipText
+                                        anchors.centerIn: parent
+                                        width: Math.min(implicitWidth, Math.max(0, svcSectionCol.width - 10))
+                                        text: logic.accountSourceLabel(settingsSourceChip.modelData, i18n.effectiveLocale)
+                                        font.pixelSize: Theme.fontSizeXSmall
+                                        font.weight: Theme.fontWeightMedium
+                                        color: settingsSourceChip.isHub ? serviceSection.svcAccent : Theme.surfaceVariantText
+                                        elide: Text.ElideRight
+                                        maximumLineCount: 1
+                                    }
                                 }
                             }
                         }
@@ -804,11 +890,21 @@ PluginSettings {
                                                     anchors.verticalCenter: parent.verticalCenter
 
                                                     Row {
+                                                        id: winCheckNameRow
                                                         width: parent.width
                                                         spacing: Theme.spacingXS
 
                                                         StyledText {
                                                             text: winCheckRow.modelData.displayName
+                                                            width: Math.min(
+                                                                implicitWidth,
+                                                                Math.max(
+                                                                    0,
+                                                                    winCheckNameRow.width
+                                                                        - (rawTagBadge.visible ? (rawTagBadge.implicitWidth + Theme.spacingXS) : 0)
+                                                                        - (newWindowBadge.visible ? (newWindowBadge.implicitWidth + Theme.spacingXS) : 0)
+                                                                )
+                                                            )
                                                             font.pixelSize: Theme.fontSizeSmall
                                                             font.weight: Theme.fontWeightMedium
                                                             color: Theme.surfaceText
@@ -818,6 +914,7 @@ PluginSettings {
                                                         }
 
                                                         Rectangle {
+                                                            id: rawTagBadge
                                                             visible: winCheckRow.modelData.rawTag !== ""
                                                             radius: Theme.cornerRadiusXS
                                                             color: Theme.chipSurface
@@ -836,6 +933,7 @@ PluginSettings {
                                                         }
 
                                                         Rectangle {
+                                                            id: newWindowBadge
                                                             visible: winCheckRow.modelData.isDiscovered && !winCheckRow.modelData.isPreset
                                                             radius: Theme.cornerRadiusXS
                                                             color: Theme.withAlpha(Theme.info, 0.16)
@@ -975,7 +1073,7 @@ PluginSettings {
     ToggleSetting {
         settingKey: "antigravityAutoRefresh"
         label: i18n.t("Antigravity Background Refresh")
-        description: i18n.t("While Antigravity CLI, Hub, IDE or ACP is active, check the cache every 90–180 seconds. Refresh expired usage for the account signed into the official agy CLI.")
+        description: i18n.t("While Antigravity CLI, Hub, IDE, ACP or T3 Code is active, check the cache every 90–180 seconds and refresh expired usage via the official agy CLI (including T3 Code accounts).")
         defaultValue: true
     }
 }

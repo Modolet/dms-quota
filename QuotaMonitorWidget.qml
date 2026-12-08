@@ -49,6 +49,7 @@ PluginComponent {
 
     // Data & runtime state
     property var services: []
+    property var knownServiceNames: ({})
     property bool hasLoaded: false
     property bool isRefreshing: false
     property bool isRefreshingAntigravity: false
@@ -70,7 +71,9 @@ PluginComponent {
         root.services,
         root.serviceMode,
         root.selectedWindows,
-        root.barSortMode
+        root.barSortMode,
+        root.knownServiceNames,
+        i18n.effectiveLocale
     )
     readonly property var barGroups: barModel.groups
     readonly property bool isCustomEmptySelection: barModel.mode === "custom" && barModel.emptySelection
@@ -80,6 +83,7 @@ PluginComponent {
             return 28;
         return root.isMultiBarGroup ? 48 : 64;
     }
+    readonly property real horizontalAccountLabelMaxWidth: root.compactLayout ? 42 : 76
     readonly property real barLogoSize: {
         if (root.compactLayout)
             return Math.max(12, Math.min(14, root.iconSize - 2));
@@ -109,11 +113,12 @@ PluginComponent {
     readonly property var quotaCommand: ["python3", root.scriptPath]
 
     function serviceAccentColor(serviceId) {
-        if (serviceId === "codex")
+        const family = logic.serviceFamily(serviceId);
+        if (family === "codex")
             return Theme.primary;
-        if (serviceId === "claude")
+        if (family === "claude")
             return Theme.secondary;
-        if (serviceId === "antigravity")
+        if (family === "antigravity")
             return Theme.info;
         return Theme.info;
     }
@@ -151,7 +156,7 @@ PluginComponent {
     }
 
     function isWindowPinnedInBar(windowId) {
-        const ids = barModel.selectedWindowIds || [];
+        const ids = barModel.pinnedWindowIds || barModel.selectedWindowIds || [];
         return ids.indexOf(windowId) !== -1;
     }
 
@@ -160,7 +165,17 @@ PluginComponent {
         return ids.indexOf(serviceId) !== -1;
     }
 
+    function _loadKnownServiceNames() {
+        if (!pluginService || !pluginId || typeof pluginService.loadPluginState !== "function")
+            return;
+        const stored = pluginService.loadPluginState(pluginId, "serviceNames", {});
+        root.knownServiceNames = logic.extractKnownServiceNames(root.services, stored);
+    }
+
     function _persistDiscoveredWindows(serviceList) {
+        const mergedNames = logic.extractKnownServiceNames(serviceList, root.knownServiceNames);
+        root.knownServiceNames = mergedNames;
+
         if (!pluginService || !pluginId || typeof pluginService.savePluginState !== "function")
             return;
         const existing = typeof pluginService.loadPluginState === "function"
@@ -169,6 +184,12 @@ PluginComponent {
         const merged = logic.extractDiscoveredWindows(serviceList, existing);
         if (JSON.stringify(merged) !== JSON.stringify(existing || []))
             pluginService.savePluginState(pluginId, "discoveredWindows", merged);
+
+        const existingNames = typeof pluginService.loadPluginState === "function"
+            ? pluginService.loadPluginState(pluginId, "serviceNames", {})
+            : {};
+        if (JSON.stringify(mergedNames) !== JSON.stringify(existingNames || {}))
+            pluginService.savePluginState(pluginId, "serviceNames", mergedNames);
     }
 
     function _applyQuotaServices(servicesList) {
@@ -340,12 +361,20 @@ PluginComponent {
         root._scheduleNextAntigravityRefresh();
     }
 
-    pillRightClickAction: () => root.refresh()
+    pillRightClickAction: () => {
+        root.refresh();
+        root.triggerAntigravityRefresh();
+    }
 
     Component.onCompleted: {
         root._componentReady = true;
+        root._loadKnownServiceNames();
         Qt.callLater(root.refresh);
         Qt.callLater(root._syncAntigravityRefresh);
+    }
+
+    onPluginServiceChanged: {
+        root._loadKnownServiceNames();
     }
 
     Component.onDestruction: {
@@ -629,6 +658,31 @@ PluginComponent {
                         anchors.verticalCenter: parent.verticalCenter
                     }
 
+                    TextMetrics {
+                        id: hAccountLabelMetrics
+                        font.pixelSize: root.compactLayout
+                            ? Math.max(8, Math.round(root.textSize * 0.72))
+                            : Math.max(9, Math.round(root.textSize * 0.80))
+                        font.weight: Theme.fontWeightMedium
+                        font.family: Theme.fontFamily
+                        text: hGroupRow.modelData.accountBarLabel || ""
+                    }
+
+                    // Concise account name when multiple Antigravity accounts exist
+                    StyledText {
+                        visible: root.showText && Boolean(hGroupRow.modelData.showAccountLabel)
+                        text: hGroupRow.modelData.accountBarLabel || ""
+                        width: Math.min(Math.ceil(hAccountLabelMetrics.width) + 1, root.horizontalAccountLabelMaxWidth)
+                        elide: (text.indexOf("@") !== -1) ? Text.ElideMiddle : Text.ElideRight
+                        maximumLineCount: 1
+                        font.pixelSize: hAccountLabelMetrics.font.pixelSize
+                        font.weight: Theme.fontWeightMedium
+                        color: (hGroupRow.modelData.status === "unavailable" || hGroupRow.modelData.status === "inactive")
+                            ? Theme.surfaceVariantText
+                            : Theme.widgetTextColor
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+
                     // Stacked micro-bars when bar style + text hidden (up to 3 entries per service run)
                     Column {
                         visible: hGroupRow.useStackedMicroBars
@@ -775,6 +829,22 @@ PluginComponent {
                         anchors.horizontalCenter: parent.horizontalCenter
                     }
 
+                    StyledText {
+                        visible: root.showText && Boolean(vGroupCol.modelData.showAccountLabel)
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
+                        elide: (text.indexOf("@") !== -1) ? Text.ElideMiddle : Text.ElideRight
+                        maximumLineCount: 1
+                        text: vGroupCol.modelData.accountBarLabel || ""
+                        font.pixelSize: root.compactLayout
+                            ? Math.max(7, Math.round(root.textSize * 0.68))
+                            : Math.max(8, Math.round(root.textSize * 0.74))
+                        font.weight: Theme.fontWeightMedium
+                        color: (vGroupCol.modelData.status === "unavailable" || vGroupCol.modelData.status === "inactive")
+                            ? Theme.surfaceVariantText
+                            : Theme.widgetTextColor
+                    }
+
                     Repeater {
                         model: vGroupCol.groupEntries
 
@@ -830,20 +900,24 @@ PluginComponent {
 
             headerActions: Component {
                 DRefreshButton {
-                    busy: root.isRefreshing
+                    busy: root.isRefreshing || root.isRefreshingAntigravity
                     tooltipText: i18n.t("Refresh quota")
-                    onClicked: root.refresh()
+                    onClicked: {
+                        root.refresh();
+                        root.triggerAntigravityRefresh();
+                    }
                 }
             }
 
-            Flickable {
+            DFlickable {
                 width: parent.width
                 implicitHeight: Math.min(popoutBody.implicitHeight, 560)
+                height: implicitHeight
                 contentWidth: width
                 contentHeight: popoutBody.implicitHeight
                 interactive: contentHeight > height
+                wheelEnabled: contentHeight > height
                 clip: true
-                boundsBehavior: Flickable.StopAtBounds
 
                 Column {
                     id: popoutBody
@@ -1055,6 +1129,8 @@ PluginComponent {
                                     Row {
                                         id: serviceTitleRow
                                         anchors.left: parent.left
+                                        anchors.right: statusPill.left
+                                        anchors.rightMargin: Theme.spacingS
                                         anchors.verticalCenter: parent.verticalCenter
                                         spacing: Theme.spacingS
 
@@ -1077,14 +1153,28 @@ PluginComponent {
                                         }
 
                                         Column {
+                                            id: serviceTitleCol
+                                            width: Math.max(0, serviceTitleRow.width - 28 - Theme.spacingS)
                                             spacing: 1
                                             anchors.verticalCenter: parent.verticalCenter
 
                                             Row {
+                                                id: serviceNameRow
+                                                width: parent.width
                                                 spacing: Theme.spacingXS
 
                                                 StyledText {
                                                     text: serviceCard.modelData.name
+                                                    width: Math.min(
+                                                        implicitWidth,
+                                                        Math.max(
+                                                            0,
+                                                            serviceNameRow.width
+                                                                - (barTagPill.visible ? (barTagPill.implicitWidth + Theme.spacingXS) : 0)
+                                                        )
+                                                    )
+                                                    elide: serviceCard.modelData.isAntigravityAccount ? Text.ElideMiddle : Text.ElideRight
+                                                    maximumLineCount: 1
                                                     font.pixelSize: Theme.fontSizeMedium
                                                     font.weight: Theme.fontWeightBold
                                                     color: Theme.surfaceText
@@ -1092,6 +1182,7 @@ PluginComponent {
                                                 }
 
                                                 Rectangle {
+                                                    id: barTagPill
                                                     visible: root.isServiceFocusedInBar(serviceCard.modelData.id)
                                                         && (root.services.length > 1 || root.serviceMode === "custom")
                                                     radius: height / 2
@@ -1112,14 +1203,22 @@ PluginComponent {
                                             }
 
                                             StyledText {
-                                                readonly property string subtitleText: logic.formatServiceUpdatedSummary(
+                                                readonly property string updatedText: logic.formatServiceUpdatedSummary(
                                                     serviceCard.modelData.status,
                                                     serviceCard.modelData.hasWindows,
                                                     serviceCard.modelData.updatedAt,
                                                     root.nowSec,
                                                     i18n.effectiveLocale
                                                 )
+                                                readonly property string subtitleText: {
+                                                    if (serviceCard.modelData.isAntigravityAccount)
+                                                        return updatedText ? ("Antigravity · " + updatedText) : "Antigravity";
+                                                    return updatedText;
+                                                }
                                                 visible: subtitleText !== ""
+                                                width: parent.width
+                                                elide: Text.ElideRight
+                                                maximumLineCount: 1
                                                 text: subtitleText
                                                 font.pixelSize: Theme.fontSizeXSmall
                                                 color: Theme.surfaceVariantText
@@ -1151,6 +1250,46 @@ PluginComponent {
                                     }
                                 }
 
+                                // Account sources for per-account services (e.g. Antigravity Hub, T3 Code)
+                                Flow {
+                                    visible: Boolean(serviceCard.modelData.hasSources)
+                                    width: parent.width
+                                    spacing: Theme.spacingXS
+
+                                    Repeater {
+                                        model: logic.toArray(serviceCard.modelData.sources)
+
+                                        Rectangle {
+                                            id: cardSourceChip
+                                            required property string modelData
+
+                                            readonly property bool isHub: logic.isHubAccountSource(modelData)
+                                            readonly property real maxChipTextWidth: Math.max(0, cardCol.width - 12)
+
+                                            radius: Theme.cornerRadiusXS
+                                            color: isHub
+                                                ? Theme.withAlpha(serviceCard.svcAccent, 0.16)
+                                                : Theme.chipSurface
+                                            border.width: isHub ? 0 : Theme.outlineWidth
+                                            border.color: Theme.outlineVariant
+                                            implicitWidth: Math.min(cardCol.width, cardSourceChipText.implicitWidth + 12)
+                                            implicitHeight: cardSourceChipText.implicitHeight + 4
+
+                                            StyledText {
+                                                id: cardSourceChipText
+                                                anchors.centerIn: parent
+                                                width: Math.min(implicitWidth, cardSourceChip.maxChipTextWidth)
+                                                text: logic.accountSourceLabel(cardSourceChip.modelData, i18n.effectiveLocale)
+                                                font.pixelSize: Theme.fontSizeXSmall
+                                                font.weight: Theme.fontWeightMedium
+                                                color: cardSourceChip.isHub ? serviceCard.svcAccent : Theme.surfaceVariantText
+                                                elide: Text.ElideRight
+                                                maximumLineCount: 1
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // Localized backend status message
                                 StyledText {
                                     visible: serviceCard.modelData.status !== "inactive"
@@ -1165,9 +1304,11 @@ PluginComponent {
                                     wrapMode: Text.WordWrap
                                 }
 
-                                // Antigravity quota windows always reflect the active agy CLI account
+                                // Legacy combined Antigravity card: quota windows reflect the active agy CLI account
                                 Item {
-                                    visible: serviceCard.modelData.id === "antigravity" && serviceCard.modelData.hasWindows
+                                    visible: serviceCard.modelData.id === "antigravity"
+                                        && serviceCard.modelData.hasWindows
+                                        && serviceCard.modelData.hasAccounts
                                     width: parent.width
                                     height: Math.max(cliQuotaHeaderRow.implicitHeight, cliQuotaScopePill.implicitHeight)
 

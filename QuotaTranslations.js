@@ -83,6 +83,8 @@ var ZH_CN = {
     "Quota windows reflect the active agy CLI account.": "额度窗口仅反映当前 agy CLI 登录账号。",
     "Detected accounts (%1)": "已识别账号（%1）",
     "Antigravity Hub (recent sign-in)": "Antigravity Hub（最近登录）",
+    "Antigravity account": "Antigravity 账号",
+    "Antigravity (Legacy)": "Antigravity（旧配置）",
 
     // Settings labels & descriptions
     "Language": "显示语言",
@@ -141,7 +143,7 @@ var ZH_CN = {
     "s": "秒",
 
     "Antigravity Background Refresh": "Antigravity 后台按需刷新",
-    "While Antigravity CLI, Hub, IDE or ACP is active, check the cache every 90–180 seconds. Refresh expired usage for the account signed into the official agy CLI.": "Antigravity CLI、Hub、IDE 或 ACP 运行时，每 90–180 秒检查一次缓存。缓存过期后，查询官方 agy CLI 当前登录账号的额度。",
+    "While Antigravity CLI, Hub, IDE, ACP or T3 Code is active, check the cache every 90–180 seconds and refresh expired usage via the official agy CLI (including T3 Code accounts).": "Antigravity CLI、Hub、IDE、ACP 或 T3 Code 运行时，每 90–180 秒检查一次缓存，并通过官方 agy CLI 按需刷新过期额度（支持 T3 Code 多账号）。",
 
     // Backend & frontend error/status messages
     "Sign in to Codex to see subscription usage.": "请登录 Codex 以查看订阅额度。",

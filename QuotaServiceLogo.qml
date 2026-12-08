@@ -13,13 +13,20 @@ Item {
     readonly property bool isUnavailable: serviceStatus === "unavailable"
     readonly property bool isInactive: serviceStatus === "inactive"
     readonly property bool isStale: serviceStatus === "stale"
-    readonly property url logoSource: serviceId ? Qt.resolvedUrl("logos/" + serviceId + ".svg") : ""
+    readonly property string logoKey: {
+        if (!serviceId)
+            return "";
+        if (serviceId === "antigravity" || /^antigravity-[0-9a-fA-F]{64}$/.test(serviceId))
+            return "antigravity";
+        return serviceId;
+    }
+    readonly property url logoSource: logoKey ? Qt.resolvedUrl("logos/" + logoKey + ".svg") : ""
     readonly property string fallbackIconName: {
-        if (serviceId === "codex")
+        if (logoKey === "codex")
             return "terminal";
-        if (serviceId === "claude")
+        if (logoKey === "claude")
             return "auto_awesome";
-        if (serviceId === "antigravity")
+        if (logoKey === "antigravity")
             return "rocket_launch";
         return "data_usage";
     }
