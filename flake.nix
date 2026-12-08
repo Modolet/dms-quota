@@ -31,8 +31,10 @@
           map (file: ./. + "/${file}") pluginFiles
           ++ [
             ./quota.py
+            ./mcp_server.py
             ./test_agy_usage.py
             ./test_quota.py
+            ./test_mcp_server.py
           ]
         );
       };
@@ -52,7 +54,7 @@
             doCheck = true;
             checkPhase = ''
               runHook preCheck
-              ${python} -B -m unittest -v test_quota test_agy_usage
+              ${python} -B -m unittest -v test_quota test_agy_usage test_mcp_server
               runHook postCheck
             '';
 
@@ -75,8 +77,14 @@
                 cat quota.py
               } > "$out/quota.py"
               chmod +x "$out/quota.py"
+              {
+                printf '#!%s\n' '${python}'
+                cat mcp_server.py
+              } > "$out/mcp_server.py"
+              chmod +x "$out/mcp_server.py"
               mkdir -p "$out/bin"
               ln -s ../quota.py "$out/bin/dms-quota"
+              ln -s ../mcp_server.py "$out/bin/dms-quota-mcp"
 
               runHook postInstall
             '';

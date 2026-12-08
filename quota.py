@@ -118,13 +118,13 @@ def antigravity_account_id(email):
 def antigravity_accounts():
     accounts = {}
 
-    def record(value, source, *, has_t3=False, usage_home=None):
+    def record(value, source, *, has_t3=False, usage_home=None, t3_instance=None):
         email = antigravity_email(value)
         if email is None:
             return
         account = accounts.setdefault(
             email.casefold(),
-            {"email": email, "sources": [], "has_t3": False, "usage_homes": []},
+            {"email": email, "sources": [], "has_t3": False, "usage_homes": [], "t3_instances": []},
         )
         if source not in account["sources"]:
             account["sources"].append(source)
@@ -132,6 +132,8 @@ def antigravity_accounts():
             account["has_t3"] = True
         if usage_home is not None and usage_home not in account["usage_homes"]:
             account["usage_homes"].append(usage_home)
+        if t3_instance is not None and t3_instance not in account["t3_instances"]:
+            account["t3_instances"].append(t3_instance)
 
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     hub = local_metadata(config / "Antigravity" / "app_storage.json")
@@ -173,7 +175,12 @@ def antigravity_accounts():
         matched_usage_home = (
             usage_home if usage_email is not None and usage_email.casefold() == email.casefold() else None
         )
-        record(email, source, has_t3=True, usage_home=matched_usage_home)
+        t3_instance = {
+            "providerInstanceId": key,
+            "displayName": display_name or "Antigravity",
+            "driver": "antigravity",
+        }
+        record(email, source, has_t3=True, usage_home=matched_usage_home, t3_instance=t3_instance)
     return list(accounts.values())
 
 
@@ -273,7 +280,7 @@ def fetch_codex(executable):
     return service("codex", "ok", "Subscription usage", int(time.time()), windows)
 
 
-def cached_codex(directory, executable, now):
+def cached_codex(directory, executable, now, *, force=False):
     path = directory / "codex.json"
     # Keep the lock file stable across atomic cache replacements.
     with os.fdopen(open_private(directory / "codex.lock", os.O_CREAT | os.O_RDWR), "rb") as lock:
@@ -282,7 +289,7 @@ def cached_codex(directory, executable, now):
         result = obj(cached.get("result"))
         checked = positive_int(cached.get("checkedAt"))
         ttl = CODEX_TTL if result.get("status") == "ok" else CODEX_BACKOFF
-        if result and checked and cached.get("source") == executable and 0 <= max(now, int(time.time())) - checked < ttl:
+        if not force and result and checked and cached.get("source") == executable and 0 <= max(now, int(time.time())) - checked < ttl:
             return result
         result = fetch_codex(executable)
         write_cache(path, {"checkedAt": int(time.time()), "source": executable, "result": result})
@@ -412,7 +419,9 @@ def cache_generation(path):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _refresh_antigravity_target(directory, cache_id, usage_homes, get_resolved_cli, agy_usage):
+def _refresh_antigravity_target(
+    directory, cache_id, usage_homes, get_resolved_cli, agy_usage, *, force=False,
+):
     path = directory / f"{cache_id}.json"
     retry_path = directory / f"{cache_id}-retry.json"
     flags = os.O_CREAT | os.O_RDWR
@@ -428,7 +437,8 @@ def _refresh_antigravity_target(directory, cache_id, usage_homes, get_resolved_c
             updated = positive_int(cached.get("updatedAt"))
             windows = statusline_windows("antigravity", cached.get("windows"))
             if (
-                updated and 0 <= now - updated < STATUSLINE_TTL
+                not force
+                and updated and 0 <= now - updated < STATUSLINE_TTL
                 and windows and windows == active_windows(windows, now)
             ):
                 return
@@ -437,7 +447,7 @@ def _refresh_antigravity_target(directory, cache_id, usage_homes, get_resolved_c
 
             retry = read_cache(retry_path)
             retry_at = positive_int(retry.get("retryAt")) or 0
-            if 0 < retry_at - now <= ANTIGRAVITY_RETRY_DELAYS[-1] + ANTIGRAVITY_RETRY_JITTER:
+            if not force and 0 < retry_at - now <= ANTIGRAVITY_RETRY_DELAYS[-1] + ANTIGRAVITY_RETRY_JITTER:
                 return
 
             previous = positive_int(retry.get("failures")) or 0
@@ -476,7 +486,7 @@ def _refresh_antigravity_target(directory, cache_id, usage_homes, get_resolved_c
                 retry_path.unlink(missing_ok=True)
 
 
-def refresh_antigravity(directory, proc=Path("/proc"), accounts=None):
+def refresh_antigravity(directory, proc=Path("/proc"), accounts=None, *, force=False):
     import agy_usage
 
     client_active = agy_usage.antigravity_running(proc)
@@ -484,11 +494,11 @@ def refresh_antigravity(directory, proc=Path("/proc"), accounts=None):
         t3_active = agy_usage.t3code_running(proc) if any(account["has_t3"] for account in accounts) else False
         targets = []
         for account in accounts:
-            account_active = client_active or (account["has_t3"] and t3_active)
+            account_active = force or client_active or (account["has_t3"] and t3_active)
             if account_active and account["usage_homes"]:
                 targets.append((antigravity_account_id(account["email"]), account["usage_homes"]))
     else:
-        targets = [("antigravity", [None])] if client_active else []
+        targets = [("antigravity", [None])] if (force or client_active) else []
 
     if not targets:
         return
@@ -510,13 +520,18 @@ def refresh_antigravity(directory, proc=Path("/proc"), accounts=None):
 
     if len(targets) == 1:
         cache_id, usage_homes = targets[0]
-        _refresh_antigravity_target(directory, cache_id, usage_homes, get_resolved_cli, agy_usage)
+        _refresh_antigravity_target(
+            directory, cache_id, usage_homes, get_resolved_cli, agy_usage, force=force,
+        )
         return
 
     pool = ThreadPoolExecutor(max_workers=min(4, len(targets)))
     try:
         futures = [
-            pool.submit(_refresh_antigravity_target, directory, cache_id, usage_homes, get_resolved_cli, agy_usage)
+            pool.submit(
+                _refresh_antigravity_target,
+                directory, cache_id, usage_homes, get_resolved_cli, agy_usage, force=force,
+            )
             for cache_id, usage_homes in targets
         ]
         for future in futures:
@@ -582,20 +597,13 @@ def terminate(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def main(*, proc=Path("/proc")):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("mode", nargs="?", choices=[f"{key}-statusline" for key in STATUSLINE_SERVICES])
-    modes.add_argument("--refresh-antigravity", action="store_true",
-                       help="refresh stale Antigravity usage while the application is active")
-    args = parser.parse_args()
-    if args.mode:
-        service_id = args.mode.removesuffix("-statusline")
-        try:
-            print(statusline(cache_directory(), service_id))
-        except OSError:
-            print(f"{SERVICE_NAMES[service_id]} quota cache unavailable")
-        return
+def collect_services(
+    *,
+    refresh_antigravity_flag=False,
+    force_refresh=False,
+    proc=Path("/proc"),
+    handle_sigterm=False,
+):
     services = []
     accounts = antigravity_accounts()
     active = has_antigravity_client(proc)
@@ -605,16 +613,17 @@ def main(*, proc=Path("/proc")):
     executable = shutil.which("codex")
     try:
         directory = cache_directory()
-        if args.refresh_antigravity:
-            # Let subprocess.run terminate its child and clean up the working directory.
-            signal.signal(signal.SIGTERM, terminate)
+        if refresh_antigravity_flag or force_refresh:
+            if handle_sigterm:
+                # Let subprocess.run terminate its child and clean up the working directory.
+                signal.signal(signal.SIGTERM, terminate)
             try:
-                refresh_antigravity(directory, proc, accounts=accounts)
+                refresh_antigravity(directory, proc, accounts=accounts, force=force_refresh)
             except (OSError, ImportError):
                 pass
         now = int(time.time())
         if executable:
-            codex = cached_codex(directory, executable, now)
+            codex = cached_codex(directory, executable, now, force=force_refresh)
             if codex["status"] == "ok":
                 codex = {**codex, "windows": active_windows(codex["windows"], int(time.time()))}
                 if not codex["windows"]:
@@ -641,10 +650,34 @@ def main(*, proc=Path("/proc")):
     for account in accounts:
         email = account["email"]
         path = directory / f"{antigravity_account_id(email)}.json" if directory is not None else None
-        account_active = active or (account["has_t3"] and t3_active)
+        account_active = force_refresh or active or (account["has_t3"] and t3_active)
         snapshot = cached_statusline("antigravity", path, now, active=account_active, account=email)
         snapshot["sources"] = account["sources"]
+        if account["t3_instances"]:
+            snapshot["t3Instances"] = account["t3_instances"]
         services.append(snapshot)
+    return services
+
+
+def main(*, proc=Path("/proc")):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("mode", nargs="?", choices=[f"{key}-statusline" for key in STATUSLINE_SERVICES])
+    modes.add_argument("--refresh-antigravity", action="store_true",
+                       help="refresh stale Antigravity usage while the application is active")
+    args = parser.parse_args()
+    if args.mode:
+        service_id = args.mode.removesuffix("-statusline")
+        try:
+            print(statusline(cache_directory(), service_id))
+        except OSError:
+            print(f"{SERVICE_NAMES[service_id]} quota cache unavailable")
+        return
+    services = collect_services(
+        refresh_antigravity_flag=args.refresh_antigravity,
+        proc=proc,
+        handle_sigterm=True,
+    )
     print(json.dumps({"services": services}, separators=(",", ":"), allow_nan=False))
 
 

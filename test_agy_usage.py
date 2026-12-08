@@ -37,6 +37,7 @@ class UsageTests(unittest.TestCase):
             "XDG_CACHE_HOME": str(self.cache.parent), "PATH": str(self.cli.parent),
             "DISPLAY": ":1", "WAYLAND_DISPLAY": "wayland-1", "DBUS_SESSION_BUS_ADDRESS": "test",
             "GEMINI_API_KEY": "test", "GOOGLE_API_KEY": "test",
+            "GEMINI_HOME": str(home / "leaked-gemini"), "AGY_HOME": str(home / "leaked-agy"),
         }
         self.now = int(time.time())
         self.reset = self.now + 86400
@@ -78,8 +79,9 @@ class UsageTests(unittest.TestCase):
             f"#!{sys.executable}\n"
             "import json, os, signal, subprocess, sys\nfrom pathlib import Path\n"
             "assert not any(key in os.environ for key in ('DISPLAY', 'WAYLAND_DISPLAY',\n"
-            "    'DBUS_SESSION_BUS_ADDRESS', 'GEMINI_API_KEY', 'GOOGLE_API_KEY'))\n"
+            "    'DBUS_SESSION_BUS_ADDRESS', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_HOME', 'AGY_HOME'))\n"
             "assert Path(os.environ['BROWSER']).name == 'false'\n"
+            "assert os.environ.get('AGY_CLI_DISABLE_AUTO_UPDATE') == 'true'\n"
             f"with Path({str(self.events)!r}).open('a') as events:\n"
             "    print(sys.argv[1], file=events)\n"
             "if sys.argv[1:] == ['--version']:\n"
@@ -104,6 +106,9 @@ class UsageTests(unittest.TestCase):
             "    if isinstance(selected, int):\n"
             "        sys.exit(selected)\n"
             "    assert 'XDG_CONFIG_HOME' not in os.environ and 'XDG_CACHE_HOME' not in os.environ\n"
+            "    assert os.environ.get('AGY_ACP_FORCE_FILE_STORAGE') == '1'\n"
+            "    assert os.environ.get('SSH_CONNECTION')\n"
+            "    assert os.environ.get('USERPROFILE') == os.environ['HOME']\n"
             "    print(json.dumps(selected))\n"
             "    sys.exit(0)\n"
             f"print({json.dumps(reply)!r})\n"
@@ -491,9 +496,19 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(panels["hubonly@example.com"]["status"], "inactive")
         self.assertEqual(panels["jp@example.com"]["status"], "ok")
         self.assertEqual(panels["jp@example.com"]["sources"], ["T3 Code (Antigravity_JP)"])
+        self.assertEqual(panels["jp@example.com"]["t3Instances"], [{
+            "providerInstanceId": "antigravity",
+            "displayName": "Antigravity_JP",
+            "driver": "antigravity",
+        }])
         self.assertEqual(panels["jp@example.com"]["windows"][0]["usedPercent"], 25.0)
         self.assertEqual(panels["us@example.com"]["status"], "ok")
         self.assertEqual(panels["us@example.com"]["sources"], ["T3 Code (Antigravity_US)"])
+        self.assertEqual(panels["us@example.com"]["t3Instances"], [{
+            "providerInstanceId": "antigravity_secondary",
+            "displayName": "Antigravity_US",
+            "driver": "antigravity",
+        }])
         self.assertEqual(panels["us@example.com"]["windows"][0]["usedPercent"], 75.0)
         # Mismatched usage-home email is never queried.
         self.assertEqual(panels["mismatch@example.com"]["status"], "unavailable")

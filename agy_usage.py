@@ -95,13 +95,27 @@ def find_cli():
 
 def _clean_env(home=None):
     env = os.environ.copy()
-    for name in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+    for name in (
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_HOME",
+        "AGY_HOME",
+    ):
         env.pop(name, None)
     env["BROWSER"] = shutil.which("false") or "/bin/false"
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     if home is not None:
         env["HOME"] = str(home)
+        env["USERPROFILE"] = str(home)
         for name in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
             env.pop(name, None)
+        # Force agy to read the file-backed token under the private usage-home
+        # rather than falling back to the desktop session keyring.
+        env["SSH_CONNECTION"] = env.get("SSH_CONNECTION") or "127.0.0.1 0 127.0.0.1 0"
+        env["AGY_ACP_FORCE_FILE_STORAGE"] = "1"
     return env
 
 
